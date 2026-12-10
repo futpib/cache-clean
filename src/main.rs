@@ -4,6 +4,7 @@ mod engine;
 mod external;
 mod fs;
 mod guard;
+mod index;
 mod model;
 mod policy;
 

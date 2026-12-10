@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Exercise real files, Git indexes, processes and kernel locks in disposable homes."""
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -316,6 +318,93 @@ class Cleanup(unittest.TestCase):
         self.assertIn('cache-clean 0.1.0', result.stdout)
         self.assertEqual(config.read_text(), 'CACHE_CLEAN_LOW_WATERMARK=3%\n')
         self.assertIn('MemoryMax=128M', (self.home / '.config/systemd/user/cache-clean.service').read_text())
+
+    def git(self, *args):
+        return subprocess.run(['git', '-C', str(self.home), *args], check=True, capture_output=True).stdout
+
+    def index_fixture(self, version, algorithm='sha1'):
+        self.git('init', '-q', f'--object-format={algorithm}')
+        tracked = self.file('.cache/tracked')
+        removed = self.file('.cache/untracked')
+        self.file('source/' + 'a' * 160 + '/first')
+        self.file('source/' + 'b' * 160 + '/last')
+        self.git('add', '.cache/tracked', 'source')
+        if version >= 3:
+            self.file('.cache/intent')
+            self.git('add', '-N', '.cache/intent')
+            self.git('update-index', '--skip-worktree', '.cache/tracked')
+        self.git('update-index', f'--index-version={version}')
+        self.assertEqual(struct.unpack('>I', (self.home / '.git/index').read_bytes()[4:8])[0], version)
+        self.age()
+        return tracked, removed
+
+    def check_index(self, version, algorithm='sha1'):
+        tracked, removed = self.index_fixture(version, algorithm)
+        self.run_clean('--apply')
+        self.assertTrue(tracked.exists())
+        self.assertFalse(removed.exists())
+        if version >= 3:
+            self.assertTrue((self.home / '.cache/intent').exists())
+
+    def test_git_index_v2(self):
+        self.check_index(2)
+
+    def test_git_index_v3_extended_flags(self):
+        self.check_index(3)
+
+    def test_git_index_v4_compressed_names(self):
+        self.check_index(4)
+
+    def test_git_index_sha256(self):
+        self.check_index(4, 'sha256')
+
+    def test_split_git_index_shared_and_replacement_paths(self):
+        tracked, removed = self.index_fixture(2)
+        self.git('update-index', '--split-index')
+        new = self.file('.cache/new-tracked')
+        tracked.write_text('changed shared entry')
+        self.git('add', '.cache/tracked', '.cache/new-tracked')
+        self.assertIn(b'link', (self.home / '.git/index').read_bytes())
+        self.age()
+        self.run_clean('--apply')
+        self.assertTrue(tracked.exists())
+        self.assertTrue(new.exists())
+        self.assertFalse(removed.exists())
+
+    def test_sparse_git_index_retains_subtree(self):
+        self.index_fixture(2)
+        (self.home / '.cache/untracked').unlink()
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture')
+        self.git('sparse-checkout', 'init', '--cone', '--sparse-index')
+        self.git('sparse-checkout', 'set', 'source')
+        self.assertIn(b'.cache/\0', self.git('ls-files', '--sparse', '-z'))
+        tracked = self.file('.cache/tracked', 'modified tracked file')
+        self.age()
+        self.run_clean('--apply')
+        self.assertTrue(tracked.exists())
+
+    def test_corrupt_and_unknown_git_indexes_retain_data(self):
+        tracked, untracked = self.index_fixture(2)
+        index = self.home / '.git/index'
+        original = index.read_bytes()
+        corrupt = bytearray(original)
+        corrupt[-1] ^= 1
+        index.write_bytes(corrupt)
+        self.run_clean('--apply')
+        self.assertTrue(tracked.exists())
+        self.assertTrue(untracked.exists())
+        body = original[:-20] + b'nope' + struct.pack('>I', 0)
+        index.write_bytes(body + hashlib.sha1(body).digest())
+        self.run_clean('--apply')
+        self.assertTrue(tracked.exists())
+        self.assertTrue(untracked.exists())
+
+    def test_git_repository_without_index(self):
+        self.git('init', '-q')
+        untracked = self.file('.cache/untracked')
+        self.age()
+        self.run_clean('--apply')
+        self.assertFalse(untracked.exists())
 
     def test_relocated_package_cmake_and_explicit_roots(self):
         build = self.cmake(".cache/paru/demo", relocated=True)

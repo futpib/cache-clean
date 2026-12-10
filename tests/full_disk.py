@@ -36,6 +36,10 @@ def worker(binary, mountpoint, mode, filesystem):
     protected = home / ".cache/ms-playwright/runtime"
     protected.parent.mkdir()
     protected.write_bytes(b"keep")
+    tracked = cache / 'tracked'
+    tracked.write_bytes(b'keep tracked source')
+    subprocess.run(['git', '-C', str(home), 'init', '-q'], check=True)
+    subprocess.run(['git', '-C', str(home), 'add', '.cache/app/tracked'], check=True)
     (home / ".cache-clean").write_text("*.disposable\n!keep/\n")
     declared = code / "artifact.disposable"
     declared.write_bytes(b"x" * 4096)
@@ -91,6 +95,7 @@ def worker(binary, mountpoint, mode, filesystem):
         after = os.statvfs(root)
         assert after.f_bavail * after.f_frsize >= capacity * 0.4, after
         assert protected.read_bytes() == b"keep"
+        assert tracked.read_bytes() == b'keep tracked source'
         assert executable.exists()
         assert not (home / "missing/runtime/cache-clean.lock").exists()
         assert len(list(cache.iterdir())) < cache_count

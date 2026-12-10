@@ -1,5 +1,5 @@
 use crate::{
-    external, fs,
+    external, fs, index,
     model::{Candidate, Kind},
 };
 use anyhow::{Result, ensure};
@@ -317,6 +317,8 @@ struct Tracked {
     index: PathBuf,
     stamp: Option<(u64, i64, i64, u64)>,
     paths: Bloom,
+    trees: Bloom,
+    valid: bool,
 }
 pub struct Git {
     entries: VecDeque<Tracked>,
@@ -336,8 +338,10 @@ impl Git {
         if let Some(position) = position {
             let entry = self.entries.remove(position).unwrap();
             if stamp(&entry.index) == entry.stamp {
-                let found = entry.paths.contains(path);
+                let found = entry.paths.contains(path) || entry.trees.ancestor_present(path);
+                let valid = entry.valid;
                 self.entries.push_back(entry);
+                ensure!(valid, "Git index could not be inspected");
                 return Ok(found);
             }
         }
@@ -349,26 +353,31 @@ impl Git {
         let index = root.join(std::ffi::OsStr::from_bytes(name));
         let before = stamp(&index);
         let mut paths = Bloom::new(512 * 1024);
-        let mut record = Vec::with_capacity(fs::MAX_PATH);
-        external::stream(external::git(&root).args(["ls-files", "-z"]), 60, |bytes| {
-            for &byte in bytes {
-                if byte == 0 {
-                    let path = root.join(std::ffi::OsStr::from_bytes(&record));
-                    fs::check_path(&path)?;
-                    paths.ancestors(&path);
-                    record.clear();
-                } else {
-                    ensure!(record.len() < fs::MAX_PATH, "Git path exceeds memory bound");
-                    record.push(byte);
+        let mut trees = Bloom::new(64 * 1024);
+        let result = (|| -> Result<()> {
+            if let Err(error) = std::fs::symlink_metadata(&index) {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(());
                 }
+                return Err(error.into());
             }
+            let format = external::output(
+                external::git(&root).args(["rev-parse", "--show-object-format"]),
+                32,
+            )?;
+            let hash_length = match format.as_slice() {
+                b"sha1\n" => 20,
+                b"sha256\n" => 32,
+                _ => anyhow::bail!("unsupported Git object format"),
+            };
+            index::read(&index, &root, hash_length, &mut paths, &mut trees)?;
+            ensure!(
+                stamp(&index) == before,
+                "Git index changed during inspection"
+            );
             Ok(())
-        })?;
-        ensure!(
-            record.is_empty() && stamp(&index) == before,
-            "Git index changed during inspection"
-        );
-        let found = paths.contains(path);
+        })();
+        let found = paths.contains(path) || trees.ancestor_present(path);
         if self.entries.len() == 4 {
             self.entries.pop_front();
         }
@@ -377,7 +386,10 @@ impl Git {
             index,
             stamp: before,
             paths,
+            trees,
+            valid: result.is_ok(),
         });
+        result?;
         Ok(found)
     }
 }

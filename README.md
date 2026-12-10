@@ -99,15 +99,20 @@ Memory consumption is bounded independently of the number of files:
 - Fixed-size conservative filters for process paths, tracked files, already
   selected paths and hard-link accounting. Hash collisions only retain extra
   data or underestimate reclaimable space; they never authorize deletion.
-- Four cached Git indexes, represented by fixed-size filters, with streaming
-  Git output. Process metadata and generated JSON/CMake files are capped at
+- Four cached Git indexes, represented by fixed-size filters. Index versions
+  2–4 are read directly in fixed chunks with SHA-1/SHA-256 checksum validation;
+  no helper loads the full index. Linked worktrees, split indexes and sparse
+  indexes are supported. Split indexes conservatively retain shared entries
+  deleted from the current index, and sparse directories retain descendants.
+  Corrupt or unsupported indexes preserve the affected data. Process metadata
+  and generated JSON/CMake files are capped at
   1 MiB; individual policy files at 64 KiB and 1,024 rules, with at most 32 nested
   policies. Oversized or ambiguous metadata is preserved rather than truncated.
 - Up to 65,536 lock descriptors per unit and 1,024 remembered parent timestamps.
   Exhausted limits conservatively retain data; there is no unbounded inventory.
 
 These bounds are not a promise that every possible policy and candidate path
-fits in 64 MiB. The supplied systemd service adds a 64 MiB memory soft limit and
+fits in 64 MiB. The supplied systemd service adds a 96 MiB memory soft limit and
 a 128 MiB hard limit. Foreground runs can also be placed in a memory-limited
 cgroup. Git/Docker/journal helpers have their own memory needs, and an existing
 Docker daemon is outside this process's memory budget.
@@ -127,6 +132,7 @@ cargo fmt --all --check
 shellcheck scripts/install.sh scripts/cache-clean
 python3 tests/full_disk.py target/release/cache-clean
 python3 tests/full_disk.py target/release/cache-clean ext4
+python3 tests/large_index.py target/release/cache-clean
 python3 scripts/benchmark.py target/release/cache-clean --files 200000
 ```
 
