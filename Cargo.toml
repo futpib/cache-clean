@@ -1,0 +1,18 @@
+[package]
+name = "cache-clean"
+version = "0.1.0"
+edition = "2024"
+description = "Bounded-memory, disk-pressure-aware cleanup of reproducible caches and build artifacts"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+ignore = "0.4.34"
+libc = "0.2.191"
+serde_json = "1.0.157"

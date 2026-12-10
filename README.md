@@ -1,0 +1,142 @@
+# cache-clean
+
+A Linux cache and build-artifact cleaner, ported from the dotfiles Python
+`cache-clean`. It starts without free disk space and uses bounded working memory
+instead of building an inventory of every file in RAM.
+
+## Use
+
+```sh
+cargo build --release --locked
+scripts/install.sh
+cache-clean                         # seven-day dry run
+cache-clean --age 3d --apply
+cache-clean --pressure              # preview low-space recovery
+cache-clean --pressure --apply      # stop once the high watermark is reached
+cache-clean --build-root ~/code --protect ~/code/important --verbose
+```
+
+The installer puts the executable in `~/.local/libexec/cache-clean`, a protected
+runtime location, and a small launcher in `~/.local/bin`. It preserves an existing
+`~/.config/cache-clean.conf`. It does **not** build at startup or enable a timer.
+An already-built executable can be passed to `scripts/install.sh` as its first
+argument. Install before running out of space; compiling and installing require
+space, running the installed program does not.
+
+For automatic cleanup:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now cache-clean.timer
+```
+
+The timer checks every five minutes. The default low/high free-space watermarks
+are 5%/8%, configurable through `CACHE_CLEAN_LOW_WATERMARK` and
+`CACHE_CLEAN_HIGH_WATERMARK` in `~/.config/cache-clean.conf`, or the corresponding
+command-line options. Values accept percentages, MiB and GiB.
+
+## Behavior carried over
+
+- Seven-day dry run by default, `--apply`, configurable age, verbose progress,
+  explicit/repeatable build roots and protected paths, and all existing manual
+  and pressure-mode switches. `cache-clean --help` lists the complete interface.
+- Disposable XDG caches; Cargo registry/source/git caches; Gradle distributions,
+  versioned caches, individually locked transforms and validated Maven artifacts;
+  npm, Bun and Dart/Pub caches.
+- Rust targets and profiles, individual rustc incremental sessions (including
+  interrupted working sessions), Node dependencies, Python virtual environments
+  in manual mode, CMake, relocated paru/yay CMake builds, Meson, Flutter/Dart,
+  and Gradle build directories.
+- Default discovery under `~/code`, `~/.scratch`, and `~/REPOS`, plus validated
+  CMake builds in other non-hidden home directories and package-helper caches.
+  Explicit build roots suppress the additional discovery.
+- Hierarchical `.cache-clean` policies using Git ignore syntax. Positive patterns
+  select disposable paths; `!` patterns preserve them; nested rules override
+  parents. Excluding a directory also excludes its descendants, so a child
+  exception requires the directory itself to remain included. Unmatched paths
+  use normal discovery. Ordinary `.gitignore` files never authorize deletion.
+- Tracked files, embedded repositories, policies, running artifacts, active
+  builds, mapped files, open descriptors, command-line paths and classpaths,
+  runtime installations, globally installed Dart applications, foreign owners,
+  and other filesystems remain protected.
+- For build and tool-cache units, both BSD `flock` and POSIX record locks are checked. Lock files and their
+  parent directories are retained, keeping their inode identities stable while
+  a waiting builder might acquire them.
+- Optional manual pacman-cache and archived-journal cleanup; Docker build/image/
+  network cleanup, with stopped containers opt-in. Docker volumes and running
+  containers are never pruned. Pressure mode only requests native Docker build
+  cache GC after validating a local daemon, filesystem and builder identity.
+- The same pressure stages: seven-day caches, seven-day incremental sessions,
+  then caches/incrementals at three days, one day, six hours and one hour, then
+  inactive builds at seven days through one hour. Within each stage, bounded
+  batches are selected oldest-first, with identity, use, policy and lock checks
+  before deletion. Regular-file access times contribute to pressure age;
+  manual age uses modification times.
+- Optional retry backoff and single-run exclusion. Exit codes: 0 for completed
+  manual cleanup or resolved/no pressure, 1 for unresolved pressure or cooldown,
+  and 2 for fatal/configuration errors.
+
+## Full disks and bounded memory
+
+The runtime needs no temporary Git repository, disk-backed index, sort spill,
+cache database or lock-file creation. A Linux abstract Unix socket provides
+single-run exclusion. Retry-state persistence is best effort: ENOSPC, inode
+exhaustion and read-only state paths cannot block cleanup. Log-write failures
+also cannot block cleanup. Directory traversal and generated-file reads use
+`O_NOATIME`; deletion uses directory descriptors and `unlinkat` without following
+symlinks.
+
+Memory consumption is bounded independently of the number of files:
+
+- Streaming depth-first traversal, bounded to 128 components and 4,096-byte paths.
+- At most 4,096 pressure candidates by default (`--batch-size 1..65536`). A
+  smaller batch saves memory but may require additional scan passes. No disk
+  space is needed to sort a batch.
+- Up to 16,384 discovered units per build class are reused across pressure
+  stages. Larger inventories fall back to streaming rescans. Ordinary source
+  files need no metadata calls during directory discovery unless a cleanup
+  policy can select them; cleanup preflight still checks every candidate entry.
+- Fixed-size conservative filters for process paths, tracked files, already
+  selected paths and hard-link accounting. Hash collisions only retain extra
+  data or underestimate reclaimable space; they never authorize deletion.
+- Four cached Git indexes, represented by fixed-size filters, with streaming
+  Git output. Process metadata and generated JSON/CMake files are capped at
+  1 MiB; individual policy files at 64 KiB and 1,024 rules, with at most 32 nested
+  policies. Oversized or ambiguous metadata is preserved rather than truncated.
+- Up to 65,536 lock descriptors per unit and 1,024 remembered parent timestamps.
+  Exhausted limits conservatively retain data; there is no unbounded inventory.
+
+These bounds are not a promise that every possible policy and candidate path
+fits in 64 MiB. The supplied systemd service adds a 64 MiB memory soft limit and
+a 128 MiB hard limit. Foreground runs can also be placed in a memory-limited
+cgroup. Git/Docker/journal helpers have their own memory needs, and an existing
+Docker daemon is outside this process's memory budget.
+
+Reclaimable space must still exist: protected, active, linked, fresh or
+unrecognized data is not deleted just to meet a watermark. Filesystem damage,
+read-only mounts or filesystems that cannot perform an unlink while full may
+prevent recovery; errors retain the affected unit. Pressure dry runs exclude
+hard links and retained locks from space estimates.
+
+## Validation and performance
+
+```sh
+cargo test --all-targets
+cargo clippy --all-targets --all-features -- -D warnings
+cargo fmt --all --check
+shellcheck scripts/install.sh scripts/cache-clean
+python3 tests/full_disk.py target/release/cache-clean
+python3 tests/full_disk.py target/release/cache-clean ext4
+python3 scripts/benchmark.py target/release/cache-clean --files 200000
+```
+
+The integration tests require Python 3 and Git; the installed application does
+not require Python. Full-disk tests mount disposable filesystems in private
+namespaces. The tmpfs tests need unprivileged user namespaces. The ext4 tests
+use `sudo -n`, `mkfs.ext4`, and a temporary loop-mounted image; they never fill the
+host filesystem. Each tests zero blocks, zero inodes, and both together, with
+the executable and log on the tested filesystem and a 64 MiB address-space cap.
+
+For a comparison, pass the original script with `--baseline /path/to/cache-clean`.
+The benchmark is a dry run over a generated home with a real Git index. See
+[validation results](docs/validation.md) for recorded measurements and limits.

@@ -1,0 +1,949 @@
+use crate::{
+    cli::{Args, watermark},
+    discover::{self, Discover, Mode, Paths},
+    external,
+    fs::{self, Visit},
+    guard::{self, Bloom, Git, Processes},
+    model::{Candidate, Kind, Progress, Usage, human, log, now},
+    policy::Policies,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::{BinaryHeap, HashSet, VecDeque},
+    fs::{File, OpenOptions},
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+const AGES: [u64; 5] = [7 * 86400, 3 * 86400, 86400, 6 * 3600, 3600];
+const MAX_LOCKS: usize = 65536;
+const MAX_INVENTORY: usize = 16384;
+fn ns(seconds: i64, nanos: i64) -> i64 {
+    seconds.saturating_mul(1_000_000_000).saturating_add(nanos)
+}
+fn cutoff(now: i64, age: u64) -> i64 {
+    ns(
+        now.saturating_sub(i64::try_from(age).unwrap_or(i64::MAX)),
+        0,
+    )
+}
+
+pub fn run(args: Args) -> Result<i32> {
+    let Some(_lock) = guard::run_lock()? else {
+        log("Another cache-clean run is active; skipping.");
+        return Ok(0);
+    };
+    let mut cleaner = Cleaner::new(args)?;
+    cleaner.run()
+}
+
+struct ParentStamp {
+    path: PathBuf,
+    observed: i64,
+    original: i64,
+}
+struct Cleaner {
+    args: Args,
+    paths: Paths,
+    filesystem: PathBuf,
+    device: u64,
+    low: u64,
+    high: u64,
+    rules: Policies,
+    git: Git,
+    processes: Option<Processes>,
+    inherited: Bloom,
+    removed: Bloom,
+    removed_count: u64,
+    parents: VecDeque<ParentStamp>,
+    inventories: [Option<Vec<Candidate>>; 2],
+    inventoried: [bool; 2],
+    progress: Progress,
+    now: i64,
+    projected: Option<u64>,
+    count: u64,
+    cache_count: u64,
+    cache_bytes: u64,
+    build_count: u64,
+    build_bytes: u64,
+}
+impl Cleaner {
+    fn new(args: Args) -> Result<Self> {
+        let home =
+            PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).canonicalize()?;
+        let filesystem = args.filesystem.as_deref().unwrap_or(&home).canonicalize()?;
+        let device = std::fs::metadata(&filesystem)?.dev();
+        let cache = fs::absolute(
+            &std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".cache")),
+        )?;
+        let cache = cache.canonicalize().unwrap_or(cache);
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let mut protected = vec![
+            cache.join("opencode"),
+            cache.join("ms-playwright"),
+            cache.join("puppeteer"),
+            cache.join("Cypress"),
+            cache.join("selenium"),
+            std::env::var_os("OPENCODE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| config.join("opencode")),
+            home.join(".codex/packages"),
+            home.join(".local/libexec"),
+            home.join(".local/share/pnpm/global"),
+            home.join(".bun/install/global"),
+        ];
+        for path in &args.protect {
+            protected.push(fs::absolute(path)?);
+        }
+        if home.join(".pub-cache/global_packages").is_dir() {
+            protected.push(home.join(".pub-cache"));
+        }
+        for path in &mut protected {
+            *path = fs::absolute(path)?;
+        }
+        let resolved: Vec<_> = protected
+            .iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .filter(|p| !protected.contains(p))
+            .collect();
+        protected.extend(resolved);
+        let external = args.build_root.is_empty();
+        let mut roots = Vec::new();
+        let requested = if external {
+            vec![home.join("code"), home.join(".scratch"), home.join("REPOS")]
+        } else {
+            args.build_root.clone()
+        };
+        for root in requested {
+            let root = fs::absolute(&root)?;
+            ensure!(
+                root != Path::new("/"),
+                "refusing filesystem root as a build root"
+            );
+            if root.is_dir() && !roots.contains(&root) {
+                roots.push(root.canonicalize()?);
+            }
+        }
+        let (capacity, _) = fs::space(&filesystem)?;
+        let low = watermark(&args.low_watermark, capacity)?;
+        let high = watermark(&args.high_watermark, capacity)?;
+        ensure!(
+            0 < low && low < high && high < capacity,
+            "watermarks must satisfy 0 < low < high < filesystem capacity"
+        );
+        let verbose = args.verbose;
+        Ok(Self {
+            args,
+            paths: Paths {
+                home,
+                cache,
+                roots,
+                protected,
+                external,
+            },
+            filesystem,
+            device,
+            low,
+            high,
+            rules: Policies::new(),
+            git: Git::new(),
+            processes: None,
+            inherited: guard::inherited_files(),
+            removed: Bloom::new(2 * 1024 * 1024),
+            removed_count: 0,
+            parents: VecDeque::new(),
+            inventories: [None, None],
+            inventoried: [false; 2],
+            progress: Progress::new(verbose),
+            now: now(),
+            projected: None,
+            count: 0,
+            cache_count: 0,
+            cache_bytes: 0,
+            build_count: 0,
+            build_bytes: 0,
+        })
+    }
+    fn free(&self) -> Result<u64> {
+        Ok(self.projected.unwrap_or(fs::space(&self.filesystem)?.1))
+    }
+    fn was_removed(&self, path: &Path) -> bool {
+        self.removed_count != 0 && self.removed.ancestor_present(path)
+    }
+    fn busy(&mut self, item: &Candidate, force: bool) -> Result<bool> {
+        if self.inherited.contains(&item.path) {
+            return Ok(true);
+        }
+        if let Some(processes) = self.processes.as_mut() {
+            processes.refresh(force)?;
+        } else {
+            self.processes = Some(Processes::new()?);
+        }
+        Ok(self
+            .processes
+            .as_ref()
+            .unwrap()
+            .busy(item, self.args.pressure))
+    }
+    fn inspect(&mut self, item: &Candidate, fresh_policy: bool) -> Result<Usage> {
+        self.progress.check("inspect", &item.path);
+        ensure!(
+            !self.paths.protected(&item.path) && !self.was_removed(&item.path),
+            "protected or already selected"
+        );
+        let meta = std::fs::symlink_metadata(&item.path)?;
+        ensure!(
+            !meta.is_symlink() || item.kind == Kind::Cache,
+            "symlink build/cache unit"
+        );
+        // Validate parent components even for symlinks that may be unlinked as cache entries.
+        fs::open(
+            item.path.parent().context("no parent")?,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+        )?;
+        let device = if self.args.pressure {
+            self.device
+        } else {
+            meta.dev()
+        };
+        if fresh_policy {
+            self.rules.refresh();
+        }
+        let state = self.rules.state(&item.path, meta.is_dir())?.state;
+        ensure!(
+            state != Some(false) && (item.kind != Kind::Declared || state == Some(true)),
+            "retained by cleanup policy"
+        );
+        let mut usage = Usage {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ..Usage::default()
+        };
+        // Linked files are excluded from pressure estimates. Manual reports use
+        // a bounded inode filter, so hard links cannot inflate the estimate.
+        let mut inodes = None;
+        fs::walk(&item.path, device, true, &mut |path, metadata| {
+            self.progress.check("inspect contents", path);
+            if self.was_removed(path) {
+                return Ok(Visit::Prune);
+            }
+            ensure!(
+                path.file_name()
+                    .is_none_or(|n| n != fs::POLICY && n != ".git"),
+                "protected descendant"
+            );
+            if state != Some(true) {
+                ensure!(
+                    self.rules.state(path, metadata.is_dir())?.state != Some(false),
+                    "retained descendant"
+                );
+            }
+            let mut modified = ns(metadata.mtime(), metadata.mtime_nsec());
+            if self.args.pressure
+                && metadata.is_dir()
+                && let Some(stamp) = self
+                    .parents
+                    .iter()
+                    .find(|s| s.path == path && s.observed == modified)
+            {
+                modified = stamp.original;
+            }
+            let used = if self.args.pressure && metadata.is_file() {
+                modified.max(ns(metadata.atime(), metadata.atime_nsec()))
+            } else {
+                modified
+            };
+            usage.used = usage.used.max(used);
+            if metadata.is_file() && !fs::lock_name(path) {
+                let count = if metadata.nlink() == 1 {
+                    true
+                } else if self.args.pressure {
+                    false
+                } else {
+                    let seen = inodes.get_or_insert_with(|| Bloom::new(256 * 1024));
+                    let key = (metadata.dev(), metadata.ino());
+                    let exists = seen.contains(&key);
+                    seen.insert(&key);
+                    !exists
+                };
+                if count {
+                    usage.bytes = usage
+                        .bytes
+                        .saturating_add(metadata.blocks().saturating_mul(512));
+                }
+            }
+            Ok(Visit::Descend)
+        })?;
+        Ok(usage)
+    }
+    fn valid(&self, item: &Candidate) -> Result<bool> {
+        let path = &item.path;
+        let parent = path.parent().context("missing parent")?;
+        Ok(match item.kind {
+            Kind::Cache | Kind::Tool | Kind::Declared => true,
+            Kind::Cmake => discover::cmake(path, None)?.starts_with(&item.project),
+            Kind::PackageCmake => {
+                let package = item.target.as_deref().context("missing package")?;
+                (fs::regular(&package.join("PKGBUILD")) || fs::exists(&package.join(".git")))
+                    && discover::cmake(path, Some(package)).is_ok()
+            }
+            Kind::Incremental => {
+                validate_session(path, item.target.as_deref().context("missing target")?)?;
+                true
+            }
+            Kind::Rust if !self.args.pressure => {
+                fs::regular(&parent.join("Cargo.toml"))
+                    || fs::regular(&path.join(".rustc_info.json"))
+            }
+            Kind::Rust => {
+                rust_info(path)?;
+                true
+            }
+            Kind::Profile => {
+                let target = item.target.as_deref().context("missing target")?;
+                profile(path, target)?;
+                let sessions = path.join("incremental");
+                if fs::exists(&sessions) {
+                    validate_sessions(&sessions, target)?;
+                }
+                true
+            }
+            Kind::Node => {
+                fs::regular(&parent.join("package.json"))
+                    && (!self.args.pressure
+                        || [
+                            "package-lock.json",
+                            "pnpm-lock.yaml",
+                            "bun.lock",
+                            "bun.lockb",
+                        ]
+                        .iter()
+                        .any(|n| fs::regular(&parent.join(n))))
+            }
+            Kind::Flutter | Kind::Dart => fs::regular(&parent.join("pubspec.yaml")),
+            Kind::Gradle => discover::gradle(parent),
+            Kind::Venv => !self.args.pressure && fs::regular(&path.join("pyvenv.cfg")),
+            Kind::Meson => {
+                fs::regular(&path.join("meson-private/coredata.dat"))
+                    && (!self.args.pressure || fs::regular(&path.join("build.ninja")))
+            }
+        })
+    }
+    fn locks(&mut self, item: &Candidate) -> Result<Locks> {
+        let mut locks = Locks::new();
+        for lock in &item.locks {
+            locks.add(lock)?;
+        }
+        if item.kind == Kind::Incremental {
+            let root = item
+                .path
+                .parent()
+                .and_then(Path::parent)
+                .context("invalid incremental path")?;
+            locks.add(
+                &root
+                    .parent()
+                    .context("missing profile")?
+                    .join(".cargo-lock"),
+            )?;
+            locks.add(&session_lock(&item.path)?)?;
+        }
+        if item.kind != Kind::Cache {
+            let device = std::fs::symlink_metadata(&item.path)?.dev();
+            fs::walk(&item.path, device, true, &mut |path, meta| {
+                self.progress.check("check locks", path);
+                if meta.is_file() && fs::lock_name(path) {
+                    locks.add(path)?;
+                }
+                Ok(Visit::Descend)
+            })?;
+        }
+        Ok(locks)
+    }
+    fn process(
+        &mut self,
+        mut item: Candidate,
+        selected: Option<Usage>,
+        age: u64,
+        ignore_age: bool,
+    ) -> Result<()> {
+        if self.was_removed(&item.path) {
+            return Ok(());
+        }
+        let result = (|| -> Result<()> {
+            ensure!(
+                !self.busy(
+                    &item,
+                    self.args.apply && !matches!(item.kind, Kind::Cache | Kind::Incremental)
+                )?,
+                "in use"
+            );
+            let scope = item.path.parent().unwrap();
+            ensure!(!self.git.tracked(&item.path, scope)?, "Git tracked");
+            let _locks = self.locks(&item)?;
+            ensure!(self.valid(&item)?, "unrecognized build");
+            let usage = self.inspect(&item, self.args.apply)?;
+            if let Some(previous) = selected {
+                ensure!(
+                    usage.dev == previous.dev
+                        && usage.ino == previous.ino
+                        && usage.used <= previous.used,
+                    "changed since selection"
+                );
+            }
+            ensure!(ignore_age || usage.used <= cutoff(self.now, age), "fresh");
+            if item
+                .locks
+                .iter()
+                .any(|l| l.file_name().is_some_and(|n| n == "modules-2.lock"))
+            {
+                ensure!(discover::maven(&item.path)?, "unrecognized Maven artifacts");
+            }
+            let parent_times = if self.args.apply && self.args.pressure {
+                self.remember_parents(&item.path)
+            } else {
+                Vec::new()
+            };
+            if self.args.apply {
+                fs::remove(
+                    &item.path,
+                    (usage.dev, usage.ino),
+                    !matches!(item.kind, Kind::Cache | Kind::Incremental),
+                )?;
+                for (path, original) in parent_times {
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        if self.parents.len() == 1024 {
+                            self.parents.pop_front();
+                        }
+                        self.parents.retain(|s| s.path != path);
+                        self.parents.push_back(ParentStamp {
+                            path,
+                            observed: ns(meta.mtime(), meta.mtime_nsec()),
+                            original,
+                        });
+                    }
+                }
+            } else if let Some(free) = &mut self.projected {
+                *free = free.saturating_add(usage.bytes);
+            }
+            item.usage = usage;
+            self.removed.insert(&item.path);
+            self.removed_count += 1;
+            self.count += 1;
+            if matches!(item.kind, Kind::Cache | Kind::Tool) {
+                self.cache_count += 1;
+                self.cache_bytes = self.cache_bytes.saturating_add(usage.bytes);
+            } else {
+                self.build_count += 1;
+                self.build_bytes = self.build_bytes.saturating_add(usage.bytes);
+            }
+            if self.args.verbose
+                || item.kind != Kind::Cache
+                || self.count <= 10
+                || self.count.is_multiple_of(1000)
+            {
+                log(format_args!(
+                    "{} {} {} ({})",
+                    if self.args.apply {
+                        "removed"
+                    } else {
+                        "would-remove"
+                    },
+                    item.kind.label(),
+                    item.path.display(),
+                    human(usage.bytes)
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.progress.detail(&error.to_string(), &item.path);
+        }
+        Ok(())
+    }
+    fn remember_parents(&self, path: &Path) -> Vec<(PathBuf, i64)> {
+        path.ancestors()
+            .skip(1)
+            .take_while(|p| *p != self.paths.home && p.starts_with(&self.paths.home))
+            .filter_map(|p| {
+                std::fs::metadata(p).ok().map(|m| {
+                    let time = ns(m.mtime(), m.mtime_nsec());
+                    let original = self
+                        .parents
+                        .iter()
+                        .find(|s| s.path == p && s.observed == time)
+                        .map_or(time, |s| s.original);
+                    (p.to_path_buf(), original)
+                })
+            })
+            .collect()
+    }
+    fn prepare_inventory(&mut self, mode: Mode, index: usize) -> Result<()> {
+        if self.inventoried[index] {
+            return Ok(());
+        }
+        let mut items = Vec::new();
+        let mut overflow = false;
+        let mut discovery = Discover::new(self.paths.clone(), self.args.verbose);
+        log("discovering build units (bounded inventory)");
+        discovery.scan(mode, &mut |item| {
+            if !overflow {
+                if items.len() == MAX_INVENTORY {
+                    items.clear();
+                    overflow = true;
+                } else {
+                    items.push(item);
+                }
+            }
+            Ok(true)
+        })?;
+        self.inventoried[index] = true;
+        if overflow {
+            log("build inventory bound reached; using streaming discovery for this class");
+        } else {
+            log(format_args!("discovered {} build unit(s)", items.len()));
+            self.inventories[index] = Some(items);
+        }
+        Ok(())
+    }
+    fn consider(
+        &mut self,
+        mut item: Candidate,
+        age: u64,
+        cursor: &Option<(i64, PathBuf)>,
+        batch: &mut BinaryHeap<Candidate>,
+    ) -> Result<bool> {
+        if self.was_removed(&item.path) || self.paths.protected(&item.path) {
+            return Ok(true);
+        }
+        let result = (|| -> Result<()> {
+            ensure!(!self.busy(&item, false)?, "in use");
+            item.usage = self.inspect(&item, false)?;
+            ensure!(
+                item.usage.bytes > 0 && item.usage.used <= cutoff(self.now, age),
+                "fresh or empty"
+            );
+            if cursor
+                .as_ref()
+                .is_some_and(|(used, path)| item.key() <= (*used, path.as_path()))
+            {
+                return Ok(());
+            }
+            if batch.len() < self.args.batch_size as usize {
+                batch.push(item.clone());
+            } else if batch.peek().is_some_and(|last| item < *last) {
+                batch.pop();
+                batch.push(item.clone());
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.progress.detail(&error.to_string(), &item.path);
+        }
+        Ok(true)
+    }
+    fn stage(&mut self, modes: &[Mode], age: u64) -> Result<()> {
+        let mut cursor: Option<(i64, PathBuf)> = None;
+        loop {
+            if self.free()? >= self.high {
+                break;
+            }
+            let mut batch = BinaryHeap::<Candidate>::with_capacity(self.args.batch_size as usize);
+            for mode in modes {
+                if matches!(mode, Mode::Builds | Mode::Incremental) {
+                    let index = usize::from(*mode == Mode::Builds);
+                    self.prepare_inventory(*mode, index)?;
+                    if let Some(items) = self.inventories[index].take() {
+                        for item in &items {
+                            self.consider(item.clone(), age, &cursor, &mut batch)?;
+                        }
+                        self.inventories[index] = Some(items);
+                        continue;
+                    }
+                }
+                let mut discovery = Discover::new(self.paths.clone(), self.args.verbose);
+                discovery.scan(*mode, &mut |item| {
+                    self.consider(item, age, &cursor, &mut batch)
+                })?;
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let full = batch.len() == self.args.batch_size as usize;
+            let sorted = batch.into_sorted_vec();
+            let last = sorted.last().unwrap();
+            cursor = Some((last.usage.used, last.path.clone()));
+            log(format_args!(
+                "processing {} candidate(s) in LRU order",
+                sorted.len()
+            ));
+            for item in sorted {
+                if self.free()? >= self.high {
+                    break;
+                }
+                let usage = item.usage;
+                self.process(item, Some(usage), age, false)?;
+            }
+            if !full {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn retry_path(&self) -> PathBuf {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.paths.home.join(".local/state"))
+            .join("cache-clean/pressure.json")
+    }
+    fn clear_retry(&self) {
+        if self.args.apply && self.args.retry_after != 0 {
+            let _ = std::fs::remove_file(self.retry_path());
+        }
+    }
+    fn retry_ready(&self) -> bool {
+        if !self.args.apply || self.args.retry_after == 0 {
+            return true;
+        }
+        let identity = serde_json::json!([self.filesystem, self.low, self.high]);
+        let state_path = self.retry_path();
+        if let Ok(bytes) = fs::read(&state_path, 65536)
+            && let Ok(state) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        {
+            let elapsed = (self.now as f64 - state["started"].as_f64().unwrap_or(0.0)).max(0.0);
+            if state["identity"] == identity && elapsed < self.args.retry_after as f64 {
+                log(format_args!(
+                    "previous cleanup attempt is cooling down; retry in {:.0}s",
+                    self.args.retry_after as f64 - elapsed
+                ));
+                return false;
+            }
+        }
+        let record = serde_json::json!({"identity": identity, "started": self.now});
+        let temporary = state_path.with_file_name(format!(".pressure.{}.tmp", std::process::id()));
+        let result = (|| -> Result<()> {
+            std::fs::create_dir_all(state_path.parent().unwrap())?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&temporary)?;
+            serde_json::to_writer(&mut file, &record)?;
+            file.flush()?;
+            std::fs::rename(&temporary, &state_path)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temporary);
+            log(format_args!(
+                "retry state unavailable ({error}); continuing cleanup without persistent backoff"
+            ));
+        }
+        true
+    }
+    fn run(&mut self) -> Result<i32> {
+        if self.args.docker_only {
+            external::docker_age(&self.args)?;
+            return Ok(0);
+        }
+        if !self.args.pressure {
+            let before = fs::space(Path::new("/"))?.1;
+            log(format_args!(
+                "{} for items older than {}s",
+                if self.args.apply {
+                    "Applying cleanup"
+                } else {
+                    "Dry run"
+                },
+                self.args.age
+            ));
+            let mut discovery = Discover::new(self.paths.clone(), self.args.verbose);
+            discovery.scan(Mode::Caches, &mut |item| {
+                let ignore = self.args.all_reproducible && item.kind == Kind::Tool;
+                self.process(item, None, self.args.age, ignore)?;
+                Ok(true)
+            })?;
+            if !self.args.no_builds {
+                for mode in [Mode::ManualBuilds, Mode::Incremental] {
+                    discovery.scan(mode, &mut |item| {
+                        self.process(item, None, self.args.age, self.args.all_reproducible)?;
+                        Ok(true)
+                    })?;
+                }
+            }
+            if !self.args.no_system {
+                external::system(
+                    &self.args,
+                    self.now
+                        .saturating_sub(i64::try_from(self.args.age).unwrap_or(i64::MAX)),
+                )?;
+            }
+            if !self.args.no_docker {
+                external::docker_age(&self.args)?;
+            }
+            log(format_args!(
+                "{} {} cache file/unit(s) ({}) and {} build unit(s) ({})",
+                if self.args.apply {
+                    "Selected"
+                } else {
+                    "Would select"
+                },
+                self.cache_count,
+                human(self.cache_bytes),
+                self.build_count,
+                human(self.build_bytes)
+            ));
+            if self.args.apply {
+                let after = fs::space(Path::new("/"))?.1;
+                log(format_args!(
+                    "root filesystem allocation {} by {}",
+                    if after >= before {
+                        "decreased"
+                    } else {
+                        "grew concurrently"
+                    },
+                    human(after.abs_diff(before))
+                ));
+            }
+            return Ok(0);
+        }
+        let initial = self.free()?;
+        log(format_args!(
+            "available {}; start below {}; stop at {}",
+            human(initial),
+            human(self.low),
+            human(self.high)
+        ));
+        if initial >= self.low {
+            self.clear_retry();
+            log("healthy; no discovery or cleanup needed");
+            return Ok(0);
+        }
+        if !self.retry_ready() {
+            return Ok(1);
+        }
+        if !self.args.apply {
+            self.projected = Some(initial);
+            log("dry run: conservative projection excludes hard-linked files and preserved locks");
+        }
+        log("stage 1: disposable/tool caches idle >=7d");
+        self.stage(&[Mode::Caches], AGES[0])?;
+        self.docker(AGES[0])?;
+        log("stage 2: Rust incremental sessions idle >=7d");
+        self.stage(&[Mode::Incremental], AGES[0])?;
+        for (index, age) in AGES[1..].iter().enumerate() {
+            if self.free()? >= self.high {
+                break;
+            }
+            log(format_args!(
+                "stage {}: disposable/tool/compiler caches idle >={}s",
+                index + 3,
+                age
+            ));
+            self.stage(&[Mode::Caches, Mode::Incremental], *age)?;
+            self.docker(*age)?;
+        }
+        for (index, age) in AGES.iter().enumerate() {
+            if self.free()? >= self.high {
+                break;
+            }
+            log(format_args!(
+                "stage {}: inactive build units idle >={}s",
+                index + 7,
+                age
+            ));
+            self.stage(&[Mode::Builds], *age)?;
+        }
+        let final_space = self.free()?;
+        log(format_args!(
+            "{} available {}; {} removal(s)",
+            if self.args.apply {
+                "measured"
+            } else {
+                "projected"
+            },
+            human(final_space),
+            self.count
+        ));
+        if final_space < self.high {
+            log("target unmet; protected data retained");
+            Ok(1)
+        } else {
+            self.clear_retry();
+            log("target reached; stopping");
+            Ok(0)
+        }
+    }
+    fn docker(&self, age: u64) -> Result<()> {
+        if !self.args.no_docker && self.free()? < self.high {
+            external::docker_pressure(self.device, self.high, age, self.args.apply);
+        }
+        Ok(())
+    }
+}
+
+struct Locks {
+    files: Vec<File>,
+    identities: HashSet<(u64, u64)>,
+}
+impl Locks {
+    fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            identities: HashSet::new(),
+        }
+    }
+    fn add(&mut self, path: &Path) -> Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        ensure!(meta.is_file() && meta.uid() == fs::uid(), "unsafe lock");
+        if self.identities.contains(&(meta.dev(), meta.ino())) {
+            return Ok(());
+        }
+        ensure!(
+            self.files.len() < MAX_LOCKS,
+            "lock count exceeds fixed bound; preserving unit"
+        );
+        let file = fs::open(path, libc::O_RDWR)?;
+        let current = file.metadata()?;
+        ensure!(
+            current.dev() == meta.dev() && current.ino() == meta.ino(),
+            "lock identity changed"
+        );
+        fs::lock(&file)?;
+        self.identities.insert((meta.dev(), meta.ino()));
+        self.files.push(file);
+        Ok(())
+    }
+}
+fn rust_info(target: &Path) -> Result<()> {
+    let data: serde_json::Value =
+        serde_json::from_slice(&fs::read(&target.join(".rustc_info.json"), 1024 * 1024)?)?;
+    ensure!(
+        (data["rustc_fingerprint"].is_u64() || data["rustc_fingerprint"].is_i64())
+            && data["outputs"].is_object(),
+        "unrecognized Rust target"
+    );
+    Ok(())
+}
+fn profile(path: &Path, target: &Path) -> Result<()> {
+    let depth = path.strip_prefix(target)?.components().count();
+    ensure!(
+        (1..=2).contains(&depth)
+            && fs::regular(&path.join(".cargo-lock"))
+            && fs::directory(&path.join("deps"))
+            && fs::directory(&path.join(".fingerprint")),
+        "unrecognized Rust profile"
+    );
+    rust_info(target)
+}
+fn session_lock(path: &Path) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .context("missing session name")?
+        .to_str()
+        .context("non-UTF8 session")?;
+    let prefix = name
+        .rsplit_once('-')
+        .context("invalid incremental session")?
+        .0;
+    ensure!(session_prefix(prefix), "invalid incremental session prefix");
+    Ok(path.parent().unwrap().join(format!("{prefix}.lock")))
+}
+fn lower_word(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+fn session_prefix(text: &str) -> bool {
+    let mut parts = text.split('-');
+    parts.next() == Some("s")
+        && parts.next().is_some_and(lower_word)
+        && parts.next().is_some_and(lower_word)
+        && parts.next().is_none()
+}
+fn validate_session(path: &Path, target: &Path) -> Result<()> {
+    let krate = path.parent().context("missing crate")?;
+    let root = krate.parent().context("missing incremental root")?;
+    ensure!(
+        root.file_name().is_some_and(|n| n == "incremental"),
+        "invalid incremental path"
+    );
+    profile(root.parent().context("missing profile")?, target)?;
+    let name = krate
+        .file_name()
+        .context("missing crate name")?
+        .to_str()
+        .context("invalid crate name")?;
+    let (prefix, suffix) = name.rsplit_once('-').context("invalid crate hash")?;
+    ensure!(
+        !prefix.is_empty()
+            && prefix
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+            && lower_word(suffix),
+        "unrecognized incremental crate"
+    );
+    let name = path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .context("invalid session name")?;
+    ensure!(
+        name.rsplit_once('-')
+            .is_some_and(|(_, tail)| lower_word(tail))
+            && fs::regular(&session_lock(path)?),
+        "unrecognized incremental session"
+    );
+    let working = name.ends_with("-working");
+    ensure!(
+        working || fs::regular(&path.join("dep-graph.bin")),
+        "missing dependency graph"
+    );
+    fs::for_children(path, |file| {
+        let name = file
+            .file_name()
+            .unwrap()
+            .to_str()
+            .context("invalid incremental file")?;
+        let known = matches!(
+            name,
+            "dep-graph.bin" | "query-cache.bin" | "work-products.bin" | "metadata.rmeta"
+        ) || name.strip_suffix(".o").is_some_and(lower_word)
+            || working && name == "dep-graph.part.bin";
+        ensure!(fs::regular(&file) && known, "unrecognized incremental file");
+        Ok(true)
+    })?;
+    Ok(())
+}
+fn validate_sessions(root: &Path, target: &Path) -> Result<()> {
+    fs::for_children(root, |krate| {
+        ensure!(
+            fs::directory(&krate),
+            "unrecognized incremental crate entry"
+        );
+        fs::for_children(&krate, |entry| {
+            if fs::directory(&entry) {
+                validate_session(&entry, target)?;
+            } else {
+                let name = entry
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .context("invalid session lock")?;
+                ensure!(
+                    fs::regular(&entry) && name.strip_suffix(".lock").is_some_and(session_prefix),
+                    "unrecognized incremental entry"
+                );
+            }
+            Ok(true)
+        })
+    })?;
+    Ok(())
+}
