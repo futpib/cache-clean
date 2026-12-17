@@ -1,4 +1,5 @@
 use crate::{
+    config::Paths,
     fs::{self, Visit},
     guard,
     model::{Candidate, Kind, Progress},
@@ -10,27 +11,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone)]
-pub struct Paths {
-    pub home: PathBuf,
-    pub cache: PathBuf,
-    pub roots: Vec<PathBuf>,
-    pub protected: Vec<PathBuf>,
-    pub external: bool,
-}
-impl Paths {
-    pub fn inside_protected(&self, path: &Path) -> bool {
-        self.protected.iter().any(|p| path.starts_with(p))
-    }
-    pub fn protected(&self, path: &Path) -> bool {
-        self.protected
-            .iter()
-            .any(|p| path.starts_with(p) || p.starts_with(path))
-    }
-    pub fn packages(&self) -> [PathBuf; 2] {
-        [self.cache.join("paru"), self.cache.join("yay")]
-    }
-}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Caches,
@@ -66,7 +46,7 @@ impl Discover {
                     self.builds(&root, mode, false, false, emit)?;
                 }
                 if self.paths.external {
-                    for root in self.paths.packages() {
+                    for root in self.paths.packages.clone() {
                         if fs::directory(&root) {
                             self.builds(&root, mode, true, true, emit)?;
                         }
@@ -109,7 +89,7 @@ impl Discover {
                 return Ok(Visit::Prune);
             }
             if meta.is_dir() {
-                if self.paths.packages().iter().any(|p| path == p)
+                if self.paths.packages.iter().any(|p| path == p)
                     || fs::exists(&path.join(".git"))
                     || fs::regular(&path.join("pyvenv.cfg"))
                     || fs::directory(&path.join("bin"))
@@ -130,16 +110,20 @@ impl Discover {
         Ok(())
     }
     fn tools(&mut self, emit: &mut impl FnMut(Candidate) -> Result<bool>) -> Result<()> {
-        for name in [
-            ".gradle/caches",
-            ".gradle/wrapper/dists",
-            ".cargo/registry/cache",
-            ".cargo/registry/src",
-            ".cargo/git",
-            ".npm/_cacache",
-            ".pub-cache",
-            ".bun/install/cache",
+        let tools = &self.paths.tools;
+        for (enabled, name) in [
+            (tools.gradle, ".gradle/caches"),
+            (tools.gradle, ".gradle/wrapper/dists"),
+            (tools.cargo, ".cargo/registry/cache"),
+            (tools.cargo, ".cargo/registry/src"),
+            (tools.cargo, ".cargo/git"),
+            (tools.npm, ".npm/_cacache"),
+            (tools.dart, ".pub-cache"),
+            (tools.bun, ".bun/install/cache"),
         ] {
+            if !enabled {
+                continue;
+            }
             let root = self.paths.home.join(name);
             if !fs::directory(&root) || self.paths.inside_protected(&root) {
                 continue;

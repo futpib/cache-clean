@@ -1,6 +1,7 @@
 use crate::{
     cli::{Args, watermark},
-    discover::{self, Discover, Mode, Paths},
+    config::Paths,
+    discover::{self, Discover, Mode},
     external,
     fs::{self, Visit},
     guard::{self, Bloom, Git, Processes},
@@ -19,7 +20,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const AGES: [u64; 5] = [7 * 86400, 3 * 86400, 86400, 6 * 3600, 3600];
 const MAX_LOCKS: usize = 65536;
 const MAX_INVENTORY: usize = 16384;
 fn ns(seconds: i64, nanos: i64) -> i64 {
@@ -49,6 +49,7 @@ struct ParentStamp {
 struct Cleaner {
     args: Args,
     paths: Paths,
+    ages: Vec<u64>,
     filesystem: PathBuf,
     device: u64,
     low: u64,
@@ -77,62 +78,7 @@ impl Cleaner {
             PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).canonicalize()?;
         let filesystem = args.filesystem.as_deref().unwrap_or(&home).canonicalize()?;
         let device = std::fs::metadata(&filesystem)?.dev();
-        let cache = fs::absolute(
-            &std::env::var_os("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".cache")),
-        )?;
-        let cache = cache.canonicalize().unwrap_or(cache);
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
-        let mut protected = vec![
-            cache.join("hermit"),
-            cache.join("opencode"),
-            cache.join("ms-playwright"),
-            cache.join("puppeteer"),
-            cache.join("Cypress"),
-            cache.join("selenium"),
-            std::env::var_os("OPENCODE_CONFIG_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| config.join("opencode")),
-            home.join(".codex/packages"),
-            home.join(".local/libexec"),
-            home.join(".local/share/pnpm/global"),
-            home.join(".bun/install/global"),
-        ];
-        for path in &args.protect {
-            protected.push(fs::absolute(path)?);
-        }
-        if home.join(".pub-cache/global_packages").is_dir() {
-            protected.push(home.join(".pub-cache"));
-        }
-        for path in &mut protected {
-            *path = fs::absolute(path)?;
-        }
-        let resolved: Vec<_> = protected
-            .iter()
-            .filter_map(|p| p.canonicalize().ok())
-            .filter(|p| !protected.contains(p))
-            .collect();
-        protected.extend(resolved);
-        let external = args.build_root.is_empty();
-        let mut roots = Vec::new();
-        let requested = if external {
-            vec![home.join("code"), home.join(".scratch"), home.join("REPOS")]
-        } else {
-            args.build_root.clone()
-        };
-        for root in requested {
-            let root = fs::absolute(&root)?;
-            ensure!(
-                root != Path::new("/"),
-                "refusing filesystem root as a build root"
-            );
-            if root.is_dir() && !roots.contains(&root) {
-                roots.push(root.canonicalize()?);
-            }
-        }
+        let (paths, ages) = Paths::load(&args, home)?;
         let (capacity, _) = fs::space(&filesystem)?;
         let low = watermark(&args.low_watermark, capacity)?;
         let high = watermark(&args.high_watermark, capacity)?;
@@ -143,13 +89,8 @@ impl Cleaner {
         let verbose = args.verbose;
         Ok(Self {
             args,
-            paths: Paths {
-                home,
-                cache,
-                roots,
-                protected,
-                external,
-            },
+            paths,
+            ages,
             filesystem,
             device,
             low,
@@ -735,12 +676,19 @@ impl Cleaner {
             self.projected = Some(initial);
             log("dry run: conservative projection excludes hard-linked files and preserved locks");
         }
-        log("stage 1: disposable/tool caches idle >=7d");
-        self.stage(&[Mode::Caches], AGES[0])?;
-        self.docker(AGES[0])?;
-        log("stage 2: Rust incremental sessions idle >=7d");
-        self.stage(&[Mode::Incremental], AGES[0])?;
-        for (index, age) in AGES[1..].iter().enumerate() {
+        let ages = self.ages.clone();
+        log(format_args!(
+            "stage 1: disposable/tool caches idle >={}s",
+            ages[0]
+        ));
+        self.stage(&[Mode::Caches], ages[0])?;
+        self.docker(ages[0])?;
+        log(format_args!(
+            "stage 2: Rust incremental sessions idle >={}s",
+            ages[0]
+        ));
+        self.stage(&[Mode::Incremental], ages[0])?;
+        for (index, age) in ages[1..].iter().enumerate() {
             if self.free()? >= self.high {
                 break;
             }
@@ -752,13 +700,13 @@ impl Cleaner {
             self.stage(&[Mode::Caches, Mode::Incremental], *age)?;
             self.docker(*age)?;
         }
-        for (index, age) in AGES.iter().enumerate() {
+        for (index, age) in ages.iter().enumerate() {
             if self.free()? >= self.high {
                 break;
             }
             log(format_args!(
                 "stage {}: inactive build units idle >={}s",
-                index + 7,
+                index + ages.len() + 2,
                 age
             ));
             self.stage(&[Mode::Builds], *age)?;

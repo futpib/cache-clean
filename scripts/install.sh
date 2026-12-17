@@ -15,6 +15,7 @@ mv -f -- "$HOME/.local/libexec/cache-clean.new" "$HOME/.local/libexec/cache-clea
 install -Dm755 -- "$project/scripts/cache-clean" "$HOME/.local/bin/cache-clean"
 install -Dm644 -- "$project/systemd/cache-clean.service" "$config/systemd/user/cache-clean.service"
 install -Dm644 -- "$project/systemd/cache-clean.timer" "$config/systemd/user/cache-clean.timer"
+install -Dm644 -- "$project/config/defaults.toml" "$HOME/.local/share/cache-clean/defaults.toml"
 if [ ! -e "$config/cache-clean.conf" ]; then
     install -Dm644 -- "$project/config/cache-clean.conf" "$config/cache-clean.conf"
 fi

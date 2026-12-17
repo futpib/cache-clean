@@ -1,4 +1,5 @@
 mod cli;
+mod config;
 mod discover;
 mod engine;
 mod external;
@@ -11,7 +12,12 @@ mod policy;
 use clap::Parser;
 
 fn main() {
-    let result = cli::Args::parse().validate().and_then(engine::run);
+    let args = cli::Args::parse();
+    if args.print_defaults {
+        print!("{}", config::DEFAULTS);
+        return;
+    }
+    let result = args.validate().and_then(engine::run);
     let code = match result {
         Ok(code) => code,
         Err(error) => {

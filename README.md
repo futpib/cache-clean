@@ -35,6 +35,50 @@ are 5%/8%, configurable through `CACHE_CLEAN_LOW_WATERMARK` and
 `CACHE_CLEAN_HIGH_WATERMARK` in `~/.config/cache-clean.conf`, or the corresponding
 command-line options. Values accept percentages, MiB and GiB.
 
+## Cleanup rules
+
+Run `cache-clean --print-defaults` to see the shipped [TOML rules](config/defaults.toml).
+The binary embeds that file so it can run on its own. Both the CLI and the
+timer read optional overrides from `$XDG_CONFIG_HOME/cache-clean/config.toml`
+(normally `~/.config/cache-clean/config.toml`) on every invocation. Put only
+the settings you want to change there to keep receiving new defaults.
+
+For example, to protect two more paths and skip Bun cache cleanup, use
+
+```toml
+[protect]
+browser = "$XDG_CACHE_HOME/my-browser"
+work = "~/code/project/keep"
+
+[tools]
+bun = false
+```
+
+Preview a separate override file with `cache-clean --config ./test.toml`.
+An explicit file takes the place of the user file. Invalid configuration or
+a missing explicit file exits with status 2 before cleanup. Files are limited
+to 64 KiB and each path list or table to 128 entries.
+
+- Tables merge by name. Under `[protect]`, a new key adds a protection, a
+  new path replaces the named rule and `false` disables that rule. For example,
+  `hermit = false` makes the Hermit installation eligible for ordinary cache
+  cleanup. Use this only if that directory is disposable. CLI `--protect`
+  entries always apply. A protection also wins over a project `.cache-clean`.
+- Paths are literal. Use absolute paths or start with `~/`, `$XDG_CACHE_HOME/`
+  or `$XDG_CONFIG_HOME/`. A protection may use an inline table with `path`,
+  an optional `env` naming a path override and an optional `if_dir` naming
+  a child directory that must exist. No shell commands run.
+- Each `[package_caches]` key names a top-level XDG cache directory.
+  Set it to `true` for package build discovery or `false` to protect it.
+  Both exclude it from ordinary file-by-file cache cleanup. The switches
+  in `[tools]` control the specialized tool cache scans. The cleaner still
+  checks tool layouts, locks, running processes and Git indexes.
+- Set `build_roots` and `pressure_ages` above the first table. Each list
+  replaces its default. CLI `--build-root` replaces the configured roots
+  and disables additional external discovery. Pressure mode accepts 1 to 32
+  strictly decreasing ages, such as `pressure_ages = ["2w", "7d", "12h"]`.
+  Manual runs keep their separate `--age` setting.
+
 ## Behavior carried over
 
 - Seven-day dry run by default, `--apply`, configurable age, verbose progress,

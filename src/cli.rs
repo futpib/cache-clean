@@ -9,13 +9,19 @@ use std::path::PathBuf;
     after_help = "Active builds, running artifacts, tracked files, runtime installations and cleanup policies are protected. Docker volumes and running containers are never pruned.\n\n.cache-clean files use Git ignore syntax: patterns select disposable paths, !patterns retain them. Nested rules override parent rules; a child exception requires its parent to remain included.\n\nPressure cleanup uses bounded batches in approximate LRU order, stopping at the high watermark. No temporary files, on-disk inventory or writable lock file are required."
 )]
 pub struct Args {
+    /// Read overrides from this TOML file (default: $XDG_CONFIG_HOME/cache-clean/config.toml)
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// Print the shipped TOML defaults and exit
+    #[arg(long, exclusive = true)]
+    pub print_defaults: bool,
     /// Perform cleanup (default: dry run)
     #[arg(long)]
     pub apply: bool,
     /// Clean only below the low free-space watermark
     #[arg(long)]
     pub pressure: bool,
-    /// Replace default discovery roots; repeatable (default: ~/code, ~/.scratch, ~/REPOS plus external CMake/package builds)
+    /// Replace configured roots and disable external discovery; repeatable
     #[arg(long, value_name = "PATH")]
     pub build_root: Vec<PathBuf>,
     /// Preserve this path and its descendants; repeatable

@@ -1,0 +1,35 @@
+# Start with just the overrides you need in ~/.config/cache-clean/config.toml.
+# Lists replace the corresponding default list. Tables merge by key.
+build_roots = ["~/code", "~/.scratch", "~/REPOS"]
+# Stages run from oldest to newest, ending at the minimum idle time.
+pressure_ages = ["7d", "3d", "1d", "6h", "1h"]
+
+# Top-level XDG cache directories reserved for package builds.
+# Set a helper to false to leave its entire directory alone.
+[package_caches]
+paru = true
+yay = true
+
+# Each tool uses its own cache layout and checks for active users and locks.
+[tools]
+gradle = true
+cargo = true
+npm = true
+dart = true
+bun = true
+
+# Literal paths protect the directory and everything below it.
+# Add a named path, change an existing path, or set its name to false.
+[protect]
+hermit = "$XDG_CACHE_HOME/hermit"
+opencode = "$XDG_CACHE_HOME/opencode"
+playwright = "$XDG_CACHE_HOME/ms-playwright"
+puppeteer = "$XDG_CACHE_HOME/puppeteer"
+cypress = "$XDG_CACHE_HOME/Cypress"
+selenium = "$XDG_CACHE_HOME/selenium"
+opencode_config = { path = "$XDG_CONFIG_HOME/opencode", env = "OPENCODE_CONFIG_DIR" }
+codex = "~/.codex/packages"
+libexec = "~/.local/libexec"
+pnpm_global = "~/.local/share/pnpm/global"
+bun_global = "~/.bun/install/global"
+pub_global = { path = "~/.pub-cache", if_dir = "global_packages" }

@@ -126,6 +126,99 @@ class Cleanup(unittest.TestCase):
         self.assertTrue(link.is_symlink())
         self.assertTrue(tool.exists())
 
+    def test_shipped_config_is_reusable(self):
+        path = Path(__file__).resolve().parent.parent / 'config/defaults.toml'
+        defaults = subprocess.check_output([BINARY, '--print-defaults'], env=self.env)
+        self.assertEqual(defaults, path.read_bytes())
+        config = self.file('.cache/config.toml', defaults)
+        tool = self.file('.cache/hermit/pkg/tool-1/binfile')
+        protected = self.file('.cache/mine/data')
+        self.env['OPENCODE_CONFIG_DIR'] = str(protected.parent)
+        dart = self.file('.pub-cache/hosted/pub.dev/pkg')
+        self.file('.pub-cache/global_packages/app/config')
+        old = self.file('.cache/disposable')
+        self.age()
+        self.run_clean('--config', str(config), '--apply')
+        self.assertFalse(old.exists())
+        for keep in (config, tool, protected, dart):
+            self.assertTrue(keep.exists(), str(keep))
+
+    def test_config_merges_named_rules_and_respects_cli_protection(self):
+        self.env['XDG_CONFIG_HOME'] = str(self.home / 'settings')
+        self.env['XDG_CACHE_HOME'] = str(self.home / 'cache')
+        self.file('settings/cache-clean/config.toml', '''
+[protect]
+custom = "$XDG_CACHE_HOME/custom"
+link = "~/linked"
+puppeteer = false
+selenium = "$XDG_CACHE_HOME/relocated"
+[tools]
+bun = false
+''')
+        kept = [self.file('cache/' + name + '/tool') for name in
+                ('custom', 'relocated', 'hermit', 'via-link', 'cli')]
+        (self.home / 'linked').symlink_to(self.home / 'cache/via-link')
+        kept.append(self.file('.bun/install/cache/package'))
+        removed = [self.file('cache/' + name + '/data') for name in ('puppeteer', 'selenium', 'old')]
+        self.age()
+        self.run_clean('--apply', '--protect', str(self.home / 'cache/cli'))
+        for path in kept:
+            self.assertTrue(path.exists(), str(path))
+        for path in removed:
+            self.assertFalse(path.exists(), str(path))
+
+    def test_config_discovery_and_explicit_roots(self):
+        self.file('.config/cache-clean/config.toml', '''
+build_roots = ["~/projects"]
+[package_caches]
+other-helper = true
+yay = false
+''')
+        untouched = self.cmake('.cache/yay/demo', relocated=True)
+        self.file('.cache/yay/demo/PKGBUILD')
+        paru = self.file('.cache/paru/demo/source')
+        package = self.cmake('.cache/other-helper/demo', relocated=True)
+        self.file('.cache/other-helper/demo/PKGBUILD')
+        for name in ('code', 'projects'):
+            self.file(name + '/example/package.json', '{}')
+            self.file(name + '/example/node_modules/module')
+        self.age()
+        subprocess.run([BINARY, '--no-system', '--no-docker', '--apply'], env=self.env,
+                       cwd='/', check=True, capture_output=True, timeout=60)
+        self.assertTrue(untouched.exists())
+        self.assertTrue(paru.exists())
+        self.assertFalse(package.exists())
+        self.assertTrue((package.parent / 'source/CMakeLists.txt').exists())
+        self.assertFalse((self.home / 'projects/example/node_modules').exists())
+        self.assertTrue((self.code / 'example/node_modules').exists())
+        self.run_clean('--apply')
+        self.assertFalse((self.code / 'example/node_modules').exists())
+
+    def test_config_pressure_ages_and_explicit_file(self):
+        self.file('.config/cache-clean/config.toml', 'pressure_ages = ["60d"]')
+        config = self.file('override.toml', 'pressure_ages = ["60d", "21d"]')
+        old = self.file('.cache/old', size=4096)
+        self.age()
+        self.run_clean('--apply', pressure=True, expected=1)
+        self.assertTrue(old.exists())
+        self.run_clean('--apply', '--config', str(config), pressure=True, expected=1)
+        self.assertFalse(old.exists())
+
+    def test_config_errors_do_not_allow_partial_cleanup(self):
+        old = self.file('.cache/old', size=4096)
+        self.age()
+        self.run_clean('--apply', '--config', str(self.home / 'missing'), expected=2)
+        for invalid in ('[protect', 'proetct = []', 'pressure_ages = []',
+                        'pressure_ages = ["1h", "1d"]', 'package_caches = { "../outside" = true }',
+                        'build_roots = ["/"]', '[tools]\nunknown = true',
+                        '[protect]\napp = "relative"', '[protect]\napp = "~/../outside"',
+                        '[protect]\napp = { path = "~/example", extra = true }',
+                        '#' + 'x' * 65536):
+            with self.subTest(config=invalid[:60]):
+                self.file('.config/cache-clean/config.toml', invalid)
+                self.run_clean('--apply', expected=2)
+                self.assertTrue(old.exists())
+
     @unittest.skipIf(os.geteuid() == 0, "root can unlink inside read-only directories")
     def test_unwritable_directories_neither_project_nor_partially_remove(self):
         blocked = self.file(".cache/app/readonly/old", size=4096)
@@ -345,11 +438,15 @@ class Cleanup(unittest.TestCase):
 
     def test_installer_with_disposable_home(self):
         config = self.file('.config/cache-clean.conf', 'CACHE_CLEAN_LOW_WATERMARK=3%\n')
+        rules = self.file('.config/cache-clean/config.toml', '[tools]\nbun = false\n')
         installer = Path(__file__).resolve().parent.parent / 'scripts/install.sh'
         subprocess.run([str(installer), BINARY], env=self.env, check=True, stdout=subprocess.DEVNULL)
         result = subprocess.run([str(self.home / '.local/bin/cache-clean'), '--version'], env=self.env,
                                 capture_output=True, text=True, check=True)
         self.assertIn('cache-clean 0.1.0', result.stdout)
+        self.assertEqual(rules.read_text(), '[tools]\nbun = false\n')
+        defaults = self.home / '.local/share/cache-clean/defaults.toml'
+        self.assertEqual(defaults.read_bytes(), subprocess.check_output([BINARY, '--print-defaults'], env=self.env))
         self.assertEqual(config.read_text(), 'CACHE_CLEAN_LOW_WATERMARK=3%\n')
         self.assertIn('MemoryMax=128M', (self.home / '.config/systemd/user/cache-clean.service').read_text())
 
