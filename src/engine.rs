@@ -12,7 +12,10 @@ use std::{
     collections::{BinaryHeap, HashSet, VecDeque},
     fs::{File, OpenOptions},
     io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -84,6 +87,7 @@ impl Cleaner {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config"));
         let mut protected = vec![
+            cache.join("hermit"),
             cache.join("opencode"),
             cache.join("ms-playwright"),
             cache.join("puppeteer"),
@@ -202,10 +206,9 @@ impl Cleaner {
             "symlink build/cache unit"
         );
         // Validate parent components even for symlinks that may be unlinked as cache entries.
-        fs::open(
-            item.path.parent().context("no parent")?,
-            libc::O_RDONLY | libc::O_DIRECTORY,
-        )?;
+        let parent = item.path.parent().context("no parent")?;
+        let directory = fs::open(parent, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        fs::require_writable(directory.as_raw_fd(), parent)?;
         let device = if self.args.pressure {
             self.device
         } else {

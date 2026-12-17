@@ -232,6 +232,16 @@ pub enum Visit {
     Prune,
     Stop,
 }
+// Unlink needs write/search access to the containing directory, even when the
+// file itself is writable. Check the same directory descriptor we opened.
+pub fn require_writable(fd: RawFd, path: &Path) -> Result<()> {
+    if unsafe { libc::faccessat(fd, c".".as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) } != 0
+    {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("unwritable directory: {}", path.display()));
+    }
+    Ok(())
+}
 pub fn walk(
     path: &Path,
     device: u64,
@@ -254,7 +264,12 @@ pub fn walk(
     };
     if metadata.is_dir() {
         let mut dir = Dir::open(path)?;
+        let mut check_access = strict;
         while let Some(name) = dir.next_entry(directories_only)? {
+            if check_access {
+                require_writable(dir.fd(), path)?;
+                check_access = false;
+            }
             if strict && (name == ".git" || name == POLICY) {
                 bail!("protected descendant: {}", path.join(name).display());
             }

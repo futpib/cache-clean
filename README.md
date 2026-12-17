@@ -57,8 +57,12 @@ command-line options. Values accept percentages, MiB and GiB.
   use normal discovery. Ordinary `.gitignore` files never authorize deletion.
 - Tracked files, embedded repositories, policies, running artifacts, active
   builds, mapped files, open descriptors, command-line paths and classpaths,
-  runtime installations, globally installed Dart applications, foreign owners,
+  runtime installations (including Hermit's managed tools and links), globally
+  installed Dart applications, foreign owners,
   and other filesystems remain protected.
+- Dry runs and cleanup both check directory permissions before counting a unit.
+  A nonempty read-only subtree keeps the whole unit intact. A read-only file
+  in a writable directory can still be removed. Permissions are never changed.
 - For build and tool-cache units, both BSD `flock` and POSIX record locks are checked. Lock files and their
   parent directories are retained, keeping their inode identities stable while
   a waiting builder might acquire them.

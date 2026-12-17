@@ -114,6 +114,40 @@ class Cleanup(unittest.TestCase):
         self.assertFalse(link.is_symlink())
         self.assertFalse(directory_link.is_symlink())
 
+    def test_hermit_packages_are_runtime_installations(self):
+        tool = self.file(".cache/hermit/pkg/tool-1.0/tool", size=4096)
+        link = self.home / ".cache/hermit/binaries/tool"
+        link.parent.mkdir()
+        link.symlink_to(tool)
+        self.age()
+        output = self.run_clean(pressure=True, expected=1)
+        self.assertIn("0 removal(s)", output)
+        self.run_clean("--apply", "--all-reproducible")
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(tool.exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root can unlink inside read-only directories")
+    def test_unwritable_directories_neither_project_nor_partially_remove(self):
+        blocked = self.file(".cache/app/readonly/old", size=4096)
+        allowed = self.file(".cache/app/normal/old", size=4096)
+        allowed.chmod(0o400)
+        self.file("code/project/.cache-clean", "/generated/\n")
+        sibling = self.file("code/project/generated/part", size=4096)
+        nested = self.file("code/project/generated/readonly/part", size=4096)
+        self.age()
+        for directory in (blocked.parent, nested.parent):
+            directory.chmod(0o500)
+            self.addCleanup(directory.chmod, 0o700)
+        output = self.run_clean("--verbose", pressure=True, expected=1)
+        self.assertIn("1 removal(s)", output)
+        self.assertIn("preserve-unwritable directory", output)
+        self.assertIn("Would select 1 cache file/unit(s) (0.00 GiB) and 0 build", self.run_clean())
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertFalse(allowed.exists())
+        for path in (blocked, sibling, nested):
+            self.assertTrue(path.exists(), str(path))
+        self.assertEqual(blocked.parent.stat().st_mode & 0o777, 0o500)
+
     def test_all_build_kinds_and_stable_locks(self):
         rust, _ = self.rust()
         cmake = self.cmake()
