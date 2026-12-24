@@ -17,6 +17,16 @@ cache-clean --pressure --apply      # stop once the high watermark is reached
 cache-clean --build-root ~/code --protect ~/code/important --verbose
 ```
 
+Each removal line shows the item's allocated size and a running total, for
+example `(4 KiB, 12 MiB total)`. Items with no estimated savings appear
+only with `-v`. Progress updates every five seconds during scans and includes the
+same total across stages, including items omitted from the normal log.
+Use `-v` to see each decision. The total includes selected caches (including
+pacman) and build outputs. Docker and journal tools report separately.
+Dry runs exclude multiply linked files, so deleting all links can free more
+space than projected. On apply, the filesystem measurement also reflects
+concurrent writes and deletions.
+
 The installer puts the executable in `~/.local/libexec/cache-clean`, a protected
 runtime location, and a small launcher in `~/.local/bin`. It preserves an existing
 `~/.config/cache-clean.conf`. It does **not** build at startup or enable a timer.
@@ -260,8 +270,8 @@ Memory consumption is bounded independently of the number of files:
   stages. Larger inventories fall back to streaming rescans. Ordinary source
   files need no metadata calls during directory discovery unless a cleanup
   policy can select them; cleanup preflight still checks every candidate entry.
-- Fixed-size conservative filters for process paths, tracked files, already
-  selected paths and hard-link accounting. Hash collisions only retain extra
+- Fixed-size conservative filters for process paths, tracked files and already
+  selected paths. Hash collisions only retain extra
   data or underestimate reclaimable space; they never authorize deletion.
 - Four cached Git indexes, represented by fixed-size filters. Index versions
   2–4 are read directly in fixed chunks with SHA-1/SHA-256 checksum validation;

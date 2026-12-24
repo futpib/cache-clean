@@ -5,7 +5,7 @@ use crate::{
     external,
     fs::{self, Visit},
     guard::{self, Bloom, Git, Processes},
-    model::{Candidate, Kind, Progress, Usage, human, log, now},
+    model::{Candidate, Kind, Progress, Usage, duration, human, log, now},
     policy::Policies,
     report::Skipped,
 };
@@ -19,6 +19,7 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 const MAX_LOCKS: usize = 65536;
@@ -67,10 +68,10 @@ struct Cleaner {
     skipped: Skipped,
     by_rule: BTreeMap<String, (u64, u64)>,
     leaves: fs::Leaves,
-    progress: Progress,
+    progress: Rc<Progress>,
     now: i64,
     projected: Option<u64>,
-    count: u64,
+    sized_count: u64,
     cache_count: u64,
     cache_bytes: u64,
     build_count: u64,
@@ -111,10 +112,10 @@ impl Cleaner {
             skipped: Skipped::default(),
             by_rule: BTreeMap::new(),
             leaves: fs::Leaves::default(),
-            progress: Progress::new(verbose),
+            progress: Rc::new(Progress::new(verbose)),
             now: now(),
             projected: None,
-            count: 0,
+            sized_count: 0,
             cache_count: 0,
             cache_bytes: 0,
             build_count: 0,
@@ -182,9 +183,6 @@ impl Cleaner {
             ino: meta.ino(),
             ..Usage::default()
         };
-        // Linked files are excluded from pressure estimates. Manual reports use
-        // a bounded inode filter, so hard links cannot inflate the estimate.
-        let mut inodes = None;
         fs::walk(&item.path, device, true, &mut |path, metadata| {
             self.progress.check("inspect contents", path);
             if let Some(rule) = &item.rule {
@@ -214,23 +212,11 @@ impl Cleaner {
                 modified
             };
             usage.used = usage.used.max(used);
-            if metadata.is_file() && !fs::lock_name(path) {
-                let count = if metadata.nlink() == 1 {
-                    true
-                } else if self.args.pressure {
-                    false
-                } else {
-                    let seen = inodes.get_or_insert_with(|| Bloom::new(256 * 1024));
-                    let key = (metadata.dev(), metadata.ino());
-                    let exists = seen.contains(&key);
-                    seen.insert(&key);
-                    !exists
-                };
-                if count {
-                    usage.bytes = usage
-                        .bytes
-                        .saturating_add(metadata.blocks().saturating_mul(512));
-                }
+            // Another candidate or a retained path may still own these blocks.
+            if metadata.is_file() && metadata.nlink() == 1 && !fs::lock_name(path) {
+                usage.bytes = usage
+                    .bytes
+                    .saturating_add(metadata.blocks().saturating_mul(512));
             }
             Ok(Visit::Descend)
         })?;
@@ -401,7 +387,10 @@ impl Cleaner {
             item.usage = usage;
             self.removed.insert(&item.path);
             self.removed_count += 1;
-            self.count += 1;
+            if usage.bytes > 0 {
+                self.sized_count += 1;
+            }
+            self.progress.add(usage.bytes);
             if self.args.audit {
                 let name = item
                     .rule
@@ -429,23 +418,22 @@ impl Cleaner {
             }
             if self.args.verbose
                 || (!self.args.audit
+                    && usage.bytes > 0
                     && (!matches!(item.kind, Kind::Cache | Kind::Declared | Kind::Generated)
                         || matches!(item.kind, Kind::Declared | Kind::Generated)
                             && usage.bytes >= 16 * 1024 * 1024
-                        || self.count <= 10
-                        || self.count.is_multiple_of(1000)))
+                        || self.sized_count <= 10
+                        || self.sized_count.is_multiple_of(1000)))
             {
-                log(format_args!(
-                    "{} {} {} ({})",
-                    if self.args.apply {
-                        "removed"
-                    } else {
-                        "would-remove"
-                    },
-                    item.kind.label(),
-                    item.path.display(),
-                    human(usage.bytes)
-                ));
+                let action = if self.args.apply {
+                    "removed"
+                } else {
+                    "would-remove"
+                };
+                self.progress.item(
+                    format_args!("{action} {} {}", item.kind.label(), item.path.display()),
+                    usage.bytes,
+                );
             }
             Ok(())
         })();
@@ -505,7 +493,7 @@ impl Cleaner {
         for i in classes.clone() {
             self.inventories[i] = Some(Vec::new());
         }
-        let mut discovery = Discover::new(self.paths.clone(), self.args.verbose);
+        let mut discovery = Discover::new(self.paths.clone(), self.progress.clone());
         discovery.leaves = std::mem::take(&mut self.leaves);
         let before = discovery.leaves.hits;
         log("discovering build units (bounded inventory)");
@@ -593,7 +581,7 @@ impl Cleaner {
                         continue;
                     }
                 }
-                let mut discovery = Discover::new(self.paths.clone(), self.args.verbose);
+                let mut discovery = Discover::new(self.paths.clone(), self.progress.clone());
                 discovery.scan(*mode, &mut |item| {
                     self.consider(item, age, &cursor, &mut batch)
                 })?;
@@ -645,8 +633,8 @@ impl Cleaner {
             let elapsed = (self.now as f64 - state["started"].as_f64().unwrap_or(0.0)).max(0.0);
             if state["identity"] == identity && elapsed < self.args.retry_after as f64 {
                 log(format_args!(
-                    "previous cleanup attempt is cooling down; retry in {:.0}s",
-                    self.args.retry_after as f64 - elapsed
+                    "previous cleanup attempt is cooling down, retry in {}",
+                    duration((self.args.retry_after as f64 - elapsed).ceil() as u64)
                 ));
                 return false;
             }
@@ -697,16 +685,20 @@ impl Cleaner {
         }
         if !self.args.pressure {
             let before = fs::space(Path::new("/"))?.1;
-            log(format_args!(
-                "{} for items older than {}s",
-                if self.args.apply {
-                    "Applying cleanup"
-                } else {
-                    "Dry run"
-                },
-                self.args.age
-            ));
-            let mut discovery = Discover::new(self.paths.clone(), self.args.verbose);
+            let action = if self.args.apply {
+                "Applying cleanup"
+            } else {
+                "Dry run"
+            };
+            let age = duration(self.args.age);
+            if self.args.all_reproducible {
+                log(format_args!(
+                    "{action} for all reproducible items (ordinary caches, networks and journals older than {age})"
+                ));
+            } else {
+                log(format_args!("{action} for items older than {age}"));
+            }
+            let mut discovery = Discover::new(self.paths.clone(), self.progress.clone());
             discovery.scan(Mode::Caches, &mut |item| {
                 let ignore = self.args.all_reproducible && item.kind == Kind::Tool;
                 self.process(item, None, self.args.age, ignore)?;
@@ -721,17 +713,20 @@ impl Cleaner {
                 }
             }
             if !self.args.no_system {
-                external::system(
+                let (count, bytes) = external::system(
                     &self.args,
+                    &self.progress,
                     self.now
                         .saturating_sub(i64::try_from(self.args.age).unwrap_or(i64::MAX)),
                 )?;
+                self.cache_count += count;
+                self.cache_bytes = self.cache_bytes.saturating_add(bytes);
             }
             if !self.args.no_docker {
                 external::docker_age(&self.args)?;
             }
             log(format_args!(
-                "{} {} cache file/unit(s) ({}) and {} build unit(s) ({})",
+                "{} {} cache file/unit(s) ({}) and {} build unit(s) ({}), {} total",
                 if self.args.apply {
                     "Selected"
                 } else {
@@ -740,7 +735,8 @@ impl Cleaner {
                 self.cache_count,
                 human(self.cache_bytes),
                 self.build_count,
-                human(self.build_bytes)
+                human(self.build_bytes),
+                self.progress.total()
             ));
             if self.args.apply {
                 let after = fs::space(Path::new("/"))?.1;
@@ -777,14 +773,14 @@ impl Cleaner {
         }
         let ages = self.ages.clone();
         log(format_args!(
-            "stage 1: disposable/tool caches idle >={}s",
-            ages[0]
+            "stage 1: disposable/tool caches idle for at least {}",
+            duration(ages[0])
         ));
         self.stage(&[Mode::Caches], ages[0])?;
         self.docker(ages[0])?;
         log(format_args!(
-            "stage 2: Rust incremental sessions idle >={}s",
-            ages[0]
+            "stage 2: Rust incremental sessions idle for at least {}",
+            duration(ages[0])
         ));
         self.stage(&[Mode::Incremental], ages[0])?;
         for (index, age) in ages[1..].iter().enumerate() {
@@ -792,9 +788,9 @@ impl Cleaner {
                 break;
             }
             log(format_args!(
-                "stage {}: disposable/tool/compiler caches idle >={}s",
+                "stage {}: disposable/tool/compiler caches idle for at least {}",
                 index + 3,
-                age
+                duration(*age)
             ));
             self.stage(&[Mode::Caches, Mode::Incremental], *age)?;
             self.docker(*age)?;
@@ -804,19 +800,20 @@ impl Cleaner {
                 break;
             }
             log(format_args!(
-                "stage {}: inactive build units idle >={}s",
+                "stage {}: inactive build units idle for at least {}",
                 index + ages.len() + 2,
-                age
+                duration(*age)
             ));
             self.stage(&[Mode::Builds], *age)?;
         }
         self.skipped
-            .report(self.device, &self.removed, &mut self.progress);
+            .report(self.device, &self.removed, &self.progress);
         let final_space = self.free()?;
         log(format_args!(
-            "selected {} of caches and {} of build artifacts",
+            "selected {} of caches and {} of build artifacts, {} total",
             human(self.cache_bytes),
-            human(self.build_bytes)
+            human(self.build_bytes),
+            self.progress.total()
         ));
         log(format_args!(
             "{} available {}; {} removal(s)",
@@ -826,7 +823,7 @@ impl Cleaner {
                 "projected"
             },
             human(final_space),
-            self.count
+            self.removed_count
         ));
         if self.args.audit {
             let mut totals: Vec<_> = self.by_rule.iter().collect();

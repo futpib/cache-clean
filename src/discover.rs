@@ -10,6 +10,7 @@ use anyhow::{Result, ensure};
 use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,15 +23,15 @@ pub enum Mode {
 }
 pub struct Discover {
     pub paths: Paths,
-    pub progress: Progress,
+    progress: Rc<Progress>,
     pub leaves: fs::Leaves,
     rules: Policies,
 }
 impl Discover {
-    pub fn new(paths: Paths, verbose: bool) -> Self {
+    pub fn new(paths: Paths, progress: Rc<Progress>) -> Self {
         Self {
             paths,
-            progress: Progress::new(verbose),
+            progress,
             leaves: fs::Leaves::default(),
             rules: Policies::new(),
         }

@@ -1,4 +1,7 @@
-use crate::{fs, model::log};
+use crate::{
+    fs,
+    model::{Progress, duration, human, log},
+};
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{
@@ -209,38 +212,33 @@ pub fn docker_age(args: &crate::cli::Args) -> Result<()> {
         log("Docker unavailable");
         return Ok(());
     }
-    let mut commands = Vec::new();
-    if args.include_stopped_containers {
-        let mut c = vec!["container".to_string(), "prune".into(), "--force".into()];
-        if !args.all_reproducible {
-            c.extend(["--filter".into(), format!("until={}s", args.age)]);
+    let resources = args
+        .include_stopped_containers
+        .then_some("container")
+        .into_iter()
+        .chain(["builder", "image", "network"]);
+    for resource in resources {
+        let mut command = vec![resource, "prune", "--force"];
+        let by_age = !args.all_reproducible || resource == "network";
+        if !by_age && matches!(resource, "builder" | "image") {
+            command.push("--all");
         }
-        commands.push(c);
-    }
-    for resource in ["builder", "image"] {
-        let mut c = vec![resource.to_string(), "prune".into(), "--force".into()];
-        if args.all_reproducible {
-            c.push("--all".into());
-        } else {
-            c.extend(["--filter".into(), format!("until={}s", args.age)]);
-        }
-        commands.push(c);
-    }
-    commands.push(vec![
-        "network".into(),
-        "prune".into(),
-        "--force".into(),
-        "--filter".into(),
-        format!("until={}s", args.age),
-    ]);
-    for c in commands {
         if args.apply {
+            let filter = format!("until={}s", args.age);
+            if by_age {
+                command.extend(["--filter", &filter]);
+            }
             ensure!(
-                Command::new("docker").args(&c).status()?.success(),
+                Command::new("docker").args(&command).status()?.success(),
                 "Docker cleanup failed"
             );
+        } else if by_age {
+            log(format_args!(
+                "would prune Docker {resource} entries older than {}",
+                duration(args.age)
+            ));
         } else {
-            log(format_args!("would run docker {}", c.join(" ")));
+            log(format_args!("would run docker {}", command.join(" ")));
         }
     }
     ensure!(
@@ -261,11 +259,12 @@ fn privileged(command: &str) -> Command {
         cmd
     }
 }
-pub fn system(args: &crate::cli::Args, cutoff: i64) -> Result<()> {
+pub fn system(args: &crate::cli::Args, progress: &Progress, cutoff: i64) -> Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let root = Path::new("/var/cache/pacman/pkg");
     let mut batch = Vec::with_capacity(100);
     let mut count = 0;
+    let mut bytes = 0_u64;
     if root.is_dir() {
         // Package caches are normally root-owned, so do not request O_NOATIME.
         for entry in std::fs::read_dir(root)? {
@@ -275,6 +274,12 @@ pub fn system(args: &crate::cli::Args, cutoff: i64) -> Result<()> {
                 continue;
             }
             count += 1;
+            let size = if meta.nlink() == 1 {
+                meta.blocks().saturating_mul(512)
+            } else {
+                0
+            };
+            bytes = bytes.saturating_add(size);
             if args.apply {
                 batch.push(path);
                 if batch.len() == 100 {
@@ -288,8 +293,11 @@ pub fn system(args: &crate::cli::Args, cutoff: i64) -> Result<()> {
                     );
                     batch.clear();
                 }
-            } else if args.verbose {
-                log(format_args!("would-remove {}", path.display()));
+            } else {
+                progress.add(size);
+                if args.verbose {
+                    progress.item(format_args!("would-remove {}", path.display()), size);
+                }
             }
         }
         if !batch.is_empty() {
@@ -303,7 +311,14 @@ pub fn system(args: &crate::cli::Args, cutoff: i64) -> Result<()> {
             );
         }
     }
-    log(format_args!("{count} package-cache file(s)"));
+    if args.apply {
+        progress.add(bytes);
+    }
+    log(format_args!(
+        "{count} package-cache file(s) ({}, {} total)",
+        human(bytes),
+        progress.total()
+    ));
     if args.include_journals {
         if args.apply {
             ensure!(
@@ -315,11 +330,11 @@ pub fn system(args: &crate::cli::Args, cutoff: i64) -> Result<()> {
             );
         } else {
             log(format_args!(
-                "would vacuum archived journals older than {}s",
-                args.age
+                "would vacuum archived journals older than {}",
+                duration(args.age)
             ));
             Command::new("journalctl").arg("--disk-usage").status()?;
         }
     }
-    Ok(())
+    Ok((count, bytes))
 }

@@ -1,6 +1,7 @@
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,8 +106,17 @@ pub fn now() -> i64 {
         .unwrap_or_default()
         .as_secs() as i64
 }
-pub fn human(bytes: u64) -> String {
-    format!("{:.2} GiB", bytes as f64 / 1024.0_f64.powi(3))
+pub fn human(bytes: u64) -> impl std::fmt::Display {
+    humansize::SizeFormatter::new(bytes, humansize::BINARY)
+}
+pub fn duration(seconds: u64) -> String {
+    // Keep cleanup cutoffs exact, including mixed units and long ages.
+    timeago::Formatter::new()
+        .ago("")
+        .too_low("0")
+        .max_unit(timeago::TimeUnit::Days)
+        .num_items(4)
+        .convert(Duration::from_secs(seconds))
 }
 pub fn log(message: impl std::fmt::Display) {
     use std::io::Write;
@@ -114,38 +124,82 @@ pub fn log(message: impl std::fmt::Display) {
     let _ = writeln!(std::io::stdout().lock(), "cache-clean: {message}");
 }
 pub struct Progress {
-    pub count: u64,
-    last: Instant,
+    count: Cell<u64>,
+    bytes: Cell<u64>,
+    last: Cell<Instant>,
     started: Instant,
-    pub verbose: bool,
+    verbose: bool,
 }
 impl Progress {
     pub fn new(verbose: bool) -> Self {
+        let started = Instant::now();
         Self {
-            count: 0,
-            last: Instant::now(),
-            started: Instant::now(),
+            count: Cell::new(0),
+            bytes: Cell::new(0),
+            last: Cell::new(started),
+            started,
             verbose,
         }
     }
-    pub fn check(&mut self, action: &str, path: &Path) {
-        self.count += 1;
+    pub fn add(&self, bytes: u64) {
+        self.bytes.set(self.bytes.get().saturating_add(bytes));
+    }
+    pub fn total(&self) -> impl std::fmt::Display {
+        human(self.bytes.get())
+    }
+    pub fn item(&self, action: impl std::fmt::Display, bytes: u64) {
+        if bytes == 0 {
+            log(action);
+        } else {
+            log(format_args!(
+                "{action} ({}, {} total)",
+                human(bytes),
+                self.total()
+            ));
+        }
+    }
+    pub fn check(&self, action: &str, path: &Path) {
+        self.count.set(self.count.get() + 1);
         if self.verbose {
             log(format_args!("{action} {}", path.display()));
         }
-        if self.last.elapsed().as_secs() >= 5 {
+        if self.last.get().elapsed().as_secs() >= 5 {
             log(format_args!(
-                "{} checked, {:.0}s elapsed; {action} {}",
-                self.count,
-                self.started.elapsed().as_secs_f64(),
+                "{} checked, {} elapsed, {} total, {action} {}",
+                self.count.get(),
+                duration(self.started.elapsed().as_secs()),
+                self.total(),
                 path.display()
             ));
-            self.last = Instant::now();
+            self.last.set(Instant::now());
         }
     }
     pub fn detail(&self, reason: &str, path: &Path) {
         if self.verbose {
             log(format_args!("preserve-{reason} {}", path.display()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_scale_from_bytes_through_large_filesystems() {
+        assert_eq!(human(0).to_string(), "0 B");
+        assert_eq!(human(512).to_string(), "512 B");
+        assert_eq!(human(1536).to_string(), "1.50 KiB");
+        assert_eq!(human(1 << 20).to_string(), "1 MiB");
+        assert_eq!(human(1 << 40).to_string(), "1 TiB");
+        assert_eq!(human(u64::MAX).to_string(), "16 EiB");
+    }
+
+    #[test]
+    fn durations_preserve_the_whole_cutoff() {
+        assert_eq!(duration(0), "0 seconds");
+        assert_eq!(duration(1), "1 second");
+        assert_eq!(duration(604800), "7 days");
+        assert_eq!(duration(90 * 86400 + 61), "90 days 1 minute 1 second");
     }
 }

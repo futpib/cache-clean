@@ -72,7 +72,7 @@ impl Skipped {
         }
     }
 
-    pub fn report(&mut self, device: u64, selected: &Bloom, progress: &mut Progress) {
+    pub fn report(&mut self, device: u64, selected: &Bloom, progress: &Progress) {
         // Size retained directories after all stages, so successful child
         // cleanups don't inflate the skipped parent, even during a dry run.
         for (dir, reason) in &self.directories {

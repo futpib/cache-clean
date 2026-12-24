@@ -103,11 +103,33 @@ class Cleanup(unittest.TestCase):
         self.age()
         fresh = self.file(".cache/app/fresh", size=4096)
         output = self.run_clean()
+        self.assertIn("Dry run for items older than 7 days", output)
+        self.assertNotIn("0.00 GiB", output)
         self.assertIn("Would select 1 cache", output)
         self.assertTrue(old.exists())
         self.run_clean("--apply")
         self.assertFalse(old.exists())
         self.assertTrue(fresh.exists())
+
+    def test_running_total_includes_quiet_items_and_spans_stages(self):
+        files = [self.file(f".cache/app/{i}", b"x" * 4096) for i in range(12)]
+        self.file("code/project/.cache-clean", "/out/\n")
+        build = self.file("code/project/out/file", b"x" * 4096)
+        self.age()
+        kib = files[0].stat().st_blocks // 2
+        total = sum(path.stat().st_blocks for path in [*files, build]) // 2
+        output = self.run_clean("--age", "90061s")
+        self.assertIn("older than 1 day 1 hour 1 minute 1 second", output)
+        self.assertIn(f"({kib} KiB, {2 * kib} KiB total)", output)
+        self.assertEqual(output.count("would-remove cache"), 10)
+        self.assertIn(f", {total} KiB total", output.splitlines()[-1])
+        audit = self.run_clean("--audit", "-v", "--batch-size", "3", pressure=True)
+        self.assertIn("idle for at least 7 days", audit)
+        self.assertIn("idle for at least 1 hour", audit)
+        self.assertIn(f"would-remove declared {build.parent} ({kib} KiB, {total} KiB total)", audit)
+        applied = self.run_clean("--apply", "-v")
+        self.assertIn(f"removed declared {build.parent} ({kib} KiB, {total} KiB total)", applied)
+        self.assertIn(f"build unit(s) ({kib} KiB), {total} KiB total", applied)
 
     def test_runtime_exclusions_and_symlinks(self):
         kept = [self.file(f".cache/{name}/keep") for name in ("opencode", "ms-playwright", "puppeteer", "Cypress", "selenium", "paru", "yay")]
@@ -244,7 +266,8 @@ yay = false
         output = self.run_clean("--verbose", pressure=True, expected=1)
         self.assertIn("1 removal(s)", output)
         self.assertIn("preserve-unwritable directory", output)
-        self.assertIn("Would select 1 cache file/unit(s) (0.00 GiB) and 0 build", self.run_clean())
+        kib = allowed.stat().st_blocks // 2
+        self.assertIn(f"Would select 1 cache file/unit(s) ({kib} KiB) and 0 build", self.run_clean())
         self.run_clean("--apply", pressure=True, expected=1)
         self.assertFalse(allowed.exists())
         for path in (blocked, sibling, nested):
@@ -385,6 +408,22 @@ yay = false
         output = self.run_clean(pressure=True, expected=1)
         self.assertIn("0 removal(s)", output)
         self.assertTrue(first.exists())
+
+    def test_manual_totals_exclude_shared_blocks_and_omit_zero_sizes(self):
+        kept = self.file("outside", size=4096)
+        self.file(".cache/empty", "")
+        os.link(kept, self.home / ".cache/a")
+        os.link(kept, self.home / ".cache/b")
+        self.age()
+        for args in ([], ["--apply", "-v"]):
+            output = self.run_clean(*args)
+            self.assertIn("3 cache file/unit(s) (0 B) and 0 build unit(s) (0 B), 0 B total", output)
+            if not args:
+                self.assertNotIn("would-remove", output)
+            else:
+                self.assertIn(f"removed cache {self.home}/.cache/empty", output)
+            self.assertNotIn("empty (", output)
+        self.assertTrue(kept.exists())
 
     def test_abstract_lock_needs_no_runtime_file(self):
         self.file(".cache/old")
@@ -1006,6 +1045,10 @@ elif '--help' in args:
 
     def test_docker_manual_command_contract(self):
         self.docker()
+        preview = subprocess.check_output([BINARY, '--docker-only', '--age', '90m'],
+                                          env=self.env, cwd='/', text=True, timeout=60)
+        self.assertIn("older than 1 hour 30 minutes", preview)
+        self.assertNotIn("5400s", preview)
         result = subprocess.run([BINARY, '--docker-only', '--apply', '--all-reproducible', '--include-stopped-containers'],
                                 env=self.env, cwd='/', capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
