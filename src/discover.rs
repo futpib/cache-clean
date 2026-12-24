@@ -4,9 +4,9 @@ use crate::{
     guard,
     model::{Candidate, Kind, Progress},
     policy::Policies,
-    rules::{self, Adapter},
+    rules::{self, Layout, Scope},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -53,20 +53,21 @@ impl Discover {
                 if self.paths.external {
                     if matches!(mode, Mode::Builds | Mode::Inventory) {
                         for rule in &self.paths.rules.tools {
-                            if rule.spec.adapter != Adapter::PubCmake {
+                            if rule.spec.source_outside.is_none() {
                                 continue;
                             }
                             let root = rule.root.as_ref().unwrap();
                             if !fs::directory(root) {
                                 continue;
                             }
-                            let result = rule.visit(root, &mut |abi| {
+                            let result = rule.visit(root, &mut |output| {
                                 let package =
-                                    root.join(abi.strip_prefix(root)?.iter().next().unwrap());
-                                if !self.paths.explicitly_protected(&abi)
-                                    && pub_cmake(&abi, &package)
+                                    root.join(output.strip_prefix(root)?.iter().next().unwrap());
+                                if !self.paths.group_build_protected(&output)
+                                    && rule.group_build(&output, &package)
                                 {
-                                    let mut item = Candidate::new(Kind::PubCmake, abi, package);
+                                    let mut item =
+                                        Candidate::new(Kind::GroupBuild, output, package);
                                     item.rule = Some(rule.clone());
                                     item.target = Some(root.clone());
                                     return emit(item);
@@ -147,7 +148,7 @@ impl Discover {
     }
     fn tools(&mut self, emit: &mut impl FnMut(Candidate) -> Result<bool>) -> Result<()> {
         for rule in &self.paths.rules.tools {
-            if rule.spec.adapter == Adapter::PubCmake {
+            if rule.spec.source_outside.is_some() {
                 continue;
             }
             let root = rule.root.as_ref().unwrap();
@@ -159,9 +160,6 @@ impl Discover {
                 let Some(locks) = rule.locks(&path) else {
                     return Ok(true);
                 };
-                if rule.spec.adapter == Adapter::Maven && !maven(&path).unwrap_or(false) {
-                    return Ok(true);
-                }
                 self.progress.check("inspect tool package", &path);
                 let mut item = Candidate::new(Kind::Tool, path, root.clone());
                 item.rule = Some(rule.clone());
@@ -255,19 +253,20 @@ impl Discover {
                 Visit::Directories
             };
             let parent = path.parent().unwrap_or(path);
-            let mut whole = None;
+            let mut whole: Option<(u8, Candidate)> = None;
             let mut prune = false;
             for rule in self.paths.rules.projects(&name) {
-                let adapter = rule.spec.adapter;
-                if (rule.spec.manual_only && mode != Mode::ManualBuilds)
-                    || (external && !matches!(adapter, Adapter::Cmake | Adapter::PackageRust))
-                    || (adapter == Adapter::PackageRust && !package)
+                let spec = &rule.spec;
+                if (spec.manual_only && mode != Mode::ManualBuilds)
+                    || (spec.pressure_only && mode == Mode::ManualBuilds)
+                    || (external && spec.scope == Scope::Project)
+                    || (spec.scope == Scope::Package && !package)
                     || !rule.matches(path)
                 {
                     continue;
                 }
-                match adapter {
-                    Adapter::PackageRust => {
+                if spec.layout == Layout::Cargo && (package || mode != Mode::ManualBuilds) {
+                    let project = if package {
                         let Some(owner) = parent
                             .ancestors()
                             .take_while(|p| p.starts_with(root))
@@ -280,32 +279,25 @@ impl Discover {
                         else {
                             continue;
                         };
-                        if !self_rust(path, owner, mode, &mut |mut item| {
-                            item.rule = Some(rule.clone());
-                            emit(item)
-                        })? {
-                            return Ok(Visit::Stop);
-                        }
+                        owner.to_owned()
+                    } else {
+                        guard::project(parent, &self.paths.home)
+                    };
+                    if !cargo_profiles(path, &project, mode, &mut |mut item| {
+                        item.rule = Some(rule.clone());
+                        emit(item)
+                    })? {
+                        return Ok(Visit::Stop);
+                    }
+                    if package {
                         return Ok(Visit::Prune);
                     }
-                    Adapter::Rust => {
-                        let project = guard::project(parent, &self.paths.home);
-                        let mut send = |mut item: Candidate| {
-                            item.rule = Some(rule.clone());
-                            emit(item)
-                        };
-                        let keep_going = if mode == Mode::ManualBuilds {
-                            send(Candidate::new(Kind::Rust, path.into(), project))?
-                        } else {
-                            self_rust(path, &project, mode, &mut send)?
-                        };
-                        if !keep_going {
-                            return Ok(Visit::Stop);
-                        }
-                        prune = true;
-                    }
-                    Adapter::Cmake if package => {
-                        if let Some(owner) = path
+                    prune = true;
+                    continue;
+                }
+                let (kind, project, owner) = if let Some(record) = &rule.record {
+                    let owner = if package {
+                        let Some(owner) = path
                             .ancestors()
                             .skip(1)
                             .take_while(|p| p.starts_with(root))
@@ -313,84 +305,64 @@ impl Discover {
                                 fs::regular(&p.join(&self.paths.rules.discovery.package_marker))
                                     || fs::exists(&p.join(".git"))
                             })
-                            && cmake(path, Some(owner)).is_ok()
-                        {
-                            let mut item = Candidate::new(
-                                Kind::PackageCmake,
-                                path.into(),
-                                guard::project(owner, &self.paths.home),
-                            );
-                            item.target = Some(owner.into());
-                            whole = Some(item);
-                        }
-                    }
-                    Adapter::Cmake | Adapter::CmakeOutputs => {
-                        let Ok(source) = cmake(path, None) else {
+                        else {
                             continue;
                         };
-                        let project = guard::project(&source, &self.paths.home);
-                        if adapter == Adapter::Cmake {
-                            let mut item = Candidate::new(Kind::Cmake, path.into(), project);
-                            item.rule = Some(rule.clone());
-                            whole = Some(item);
-                        } else if mode != Mode::Incremental
-                            && !rule.outputs(path, &project, emit)?
-                        {
-                            return Ok(Visit::Stop);
-                        }
+                        Some(owner)
+                    } else {
+                        None
+                    };
+                    let Ok(source) = record.source(path, owner) else {
+                        continue;
+                    };
+                    let kind = if package {
+                        Kind::PackageBuild
+                    } else {
+                        Kind::Project
+                    };
+                    (
+                        kind,
+                        guard::project(owner.unwrap_or(&source), &self.paths.home),
+                        owner,
+                    )
+                } else {
+                    (
+                        Kind::Project,
+                        guard::project(parent, &self.paths.home),
+                        None,
+                    )
+                };
+                if rule.whole() {
+                    if whole
+                        .as_ref()
+                        .is_none_or(|(priority, _)| spec.priority > *priority)
+                    {
+                        let mut item = Candidate::new(kind, path.into(), project);
+                        item.rule = Some(rule.clone());
+                        item.target = owner.map(Path::to_owned);
+                        whole = Some((spec.priority, item));
                     }
-                    Adapter::Generated | Adapter::FlutterCache => {
-                        if mode == Mode::Incremental
-                            || (adapter == Adapter::FlutterCache && mode == Mode::ManualBuilds)
-                        {
-                            continue;
-                        }
-                        let kind = if adapter == Adapter::FlutterCache {
-                            Kind::FlutterCache
-                        } else {
-                            Kind::Generated
-                        };
-                        if !rule.visit(path, &mut |output| {
-                            let mut item = Candidate::new(
-                                kind,
-                                output,
-                                guard::project(parent, &self.paths.home),
-                            );
-                            item.rule = Some(rule.clone());
-                            item.target = Some(path.into());
-                            let Some(locks) = rule.locks(&item.path) else {
+                } else if mode != Mode::Incremental {
+                    let more = if rule.manifest() {
+                        rule.outputs(path, &project, emit)?
+                    } else {
+                        rule.visit(path, &mut |output| {
+                            let Some(locks) = rule.locks(&output) else {
                                 return Ok(true);
                             };
+                            let mut item = Candidate::new(Kind::Generated, output, project.clone());
+                            item.rule = Some(rule.clone());
+                            item.target = Some(path.into());
                             item.locks = locks;
                             emit(item)
-                        })? {
-                            return Ok(Visit::Stop);
-                        }
-                    }
-                    Adapter::Maven | Adapter::PubCmake => unreachable!(),
-                    other => {
-                        let kind = match other {
-                            Adapter::Node => Kind::Node,
-                            Adapter::Dart => Kind::Dart,
-                            Adapter::Flutter => Kind::Flutter,
-                            Adapter::Gradle => Kind::Gradle,
-                            Adapter::Venv => Kind::Venv,
-                            Adapter::Meson => Kind::Meson,
-                            _ => unreachable!(),
-                        };
-                        if whole.is_none() || kind == Kind::Meson {
-                            let mut item = Candidate::new(
-                                kind,
-                                path.into(),
-                                guard::project(parent, &self.paths.home),
-                            );
-                            item.rule = Some(rule.clone());
-                            whole = Some(item);
-                        }
+                        })?
+                    };
+                    if !more {
+                        return Ok(Visit::Stop);
                     }
                 }
             }
-            if let Some(item) = whole {
+            if let Some((_, item)) = whole {
                 if mode != Mode::Incremental && !emit(item)? {
                     return Ok(Visit::Stop);
                 }
@@ -416,17 +388,6 @@ impl Discover {
 }
 pub fn dirs(path: &Path, mut f: impl FnMut(PathBuf) -> Result<bool>) -> Result<bool> {
     fs::for_children(path, |p| if fs::directory(&p) { f(p) } else { Ok(true) })
-}
-pub fn pub_cmake(path: &Path, package: &Path) -> bool {
-    // Only generated native units whose source belongs to the package
-    // can pass through the runtime protection.
-    let Some(tree) = path.ancestors().nth(3) else {
-        return false;
-    };
-    tree.starts_with(package)
-        && tree != package
-        && cmake(path, None)
-            .is_ok_and(|source| source.starts_with(package) && !source.starts_with(tree))
 }
 pub fn split_profile(profile: &Path) -> bool {
     if fs::exists(&profile.join("build")) {
@@ -484,7 +445,7 @@ pub fn cargo_build(profile: &Path) -> bool {
     .unwrap_or(false)
         && found
 }
-fn self_rust(
+fn cargo_profiles(
     target: &Path,
     project: &Path,
     mode: Mode,
@@ -548,115 +509,4 @@ fn hex(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-pub fn maven(path: &Path) -> Result<bool> {
-    let prefix = format!(
-        "{}-{}",
-        path.parent()
-            .unwrap()
-            .file_name()
-            .unwrap()
-            .to_string_lossy(),
-        path.file_name().unwrap().to_string_lossy()
-    );
-    let mut nonempty = false;
-    let mut valid = true;
-    fs::for_children(path, |hash| {
-        nonempty = true;
-        let name = hash.file_name().unwrap().to_string_lossy();
-        if !((1..=40).contains(&name.len()) || name.len() == 64)
-            || !hex(&name)
-            || !fs::directory(&hash)
-        {
-            valid = false;
-            return Ok(false);
-        }
-        let mut artifacts = false;
-        fs::for_children(&hash, |file| {
-            artifacts = true;
-            let name = file.file_name().unwrap().to_string_lossy();
-            valid &= fs::regular(&file)
-                && (name.starts_with(&format!("{prefix}."))
-                    || name.starts_with(&format!("{prefix}-")));
-            Ok(valid)
-        })?;
-        valid &= artifacts;
-        Ok(valid)
-    })?;
-    Ok(nonempty && valid)
-}
-pub fn cmake(build: &Path, package: Option<&Path>) -> Result<PathBuf> {
-    ensure!(
-        !fs::exists(&build.join("CMakeLists.txt")),
-        "in-source CMake build"
-    );
-    let cache = fs::text(&build.join("CMakeCache.txt"), 1024 * 1024)?;
-    ensure!(
-        cache.lines().next() == Some("# This is the CMakeCache file."),
-        "unrecognized CMake cache"
-    );
-    let get = |key: &str| -> Result<&str> {
-        let prefix = format!("{key}:INTERNAL=");
-        let mut matches = cache.lines().filter_map(|l| l.strip_prefix(&prefix));
-        let value = matches
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("missing CMake field"))?;
-        ensure!(matches.next().is_none(), "duplicate CMake field");
-        Ok(value)
-    };
-    let original = Path::new(get("CMAKE_CACHEFILE_DIR")?);
-    let mut source = PathBuf::from(get("CMAKE_HOME_DIRECTORY")?);
-    fs::check_path(original)?;
-    fs::check_path(&source)?;
-    if let Some(package) = package {
-        let relative = build.strip_prefix(package)?;
-        ensure!(
-            relative.components().count() > 0,
-            "CMake build equals package"
-        );
-        let old_package = original
-            .ancestors()
-            .nth(relative.components().count())
-            .ok_or_else(|| anyhow::anyhow!("bad relocated build"))?;
-        ensure!(
-            original.strip_prefix(old_package)? == relative,
-            "relocated CMake layout differs"
-        );
-        source = package.join(source.strip_prefix(old_package)?);
-        ensure!(
-            fs::regular(&source.join("CMakeLists.txt")) || fs::exists(&source.join(".git")),
-            "missing package source"
-        );
-    } else {
-        ensure!(
-            original == build && fs::regular(&source.join("CMakeLists.txt")),
-            "CMake source mismatch"
-        );
-    }
-    fs::open(&source, libc::O_RDONLY | libc::O_DIRECTORY)?;
-    ensure!(!source.starts_with(build), "CMake source inside build");
-    ensure!(
-        fs::text(&build.join("CMakeFiles/cmake.check_cache"), 65536)?
-            .contains("generated by cmake"),
-        "missing CMake generated marker"
-    );
-    let generator = get("CMAKE_GENERATOR")?;
-    ensure!(
-        matches!(generator, "Ninja" | "Ninja Multi-Config" | "Unix Makefiles"),
-        "unsupported CMake generator"
-    );
-    let backend = fs::open(
-        &build.join(if generator == "Unix Makefiles" {
-            "Makefile"
-        } else {
-            "build.ninja"
-        }),
-        libc::O_RDONLY | libc::O_NOATIME,
-    )?;
-    use std::io::Read;
-    let marker = b"# CMAKE generated file: DO NOT EDIT!\n";
-    let mut prefix = [0; 37];
-    (&backend).read_exact(&mut prefix)?;
-    ensure!(&prefix == marker, "unrecognized CMake backend");
-    Ok(source)
 }

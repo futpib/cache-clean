@@ -1,7 +1,7 @@
 use crate::{
     cli::{Args, duration},
     fs,
-    rules::{Discovery, ProcessNames, Rules},
+    rules::{Discovery, ProcessNames, Rules, ToolGuard, record},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -22,21 +22,14 @@ struct Config {
     build_roots: Vec<String>,
     package_caches: BTreeMap<String, bool>,
     pressure_ages: Vec<String>,
-    tools: Tools,
+    tools: BTreeMap<String, bool>,
+    tool_guards: BTreeMap<String, ToolGuard>,
+    records: BTreeMap<String, record::BuildRecord>,
+    presets: BTreeMap<String, toml::Table>,
     protect: BTreeMap<String, Protection>,
     discovery: Discovery,
-    processes: ProcessNames,
+    processes: BTreeMap<String, Vec<String>>,
     rules: BTreeMap<String, toml::Value>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Tools {
-    pub gradle: bool,
-    pub cargo: bool,
-    pub npm: bool,
-    pub bun: bool,
-    pub dart: bool,
 }
 
 #[derive(Deserialize)]
@@ -49,7 +42,8 @@ enum Protection {
         env: Option<String>,
         if_dir: Option<String>,
         #[serde(default)]
-        allow_pub_cmake: bool,
+        #[serde(alias = "allow_pub_cmake")]
+        allow_group_builds: bool,
     },
 }
 
@@ -62,7 +56,7 @@ pub struct Paths {
     pub rules: std::sync::Arc<Rules>,
     pub external: bool,
     protected: Vec<PathBuf>,
-    pub_runtime: Option<PathBuf>,
+    group_roots: Vec<PathBuf>,
 }
 
 fn read_config(path: &Path, required: bool) -> Result<Option<String>> {
@@ -225,12 +219,12 @@ impl Paths {
             "at most 128 entries per path list"
         );
         let mut protected = vec![fs::absolute(file)?];
-        let mut pub_runtime = None;
+        let mut group_roots = Vec::new();
         for (key, rule) in settings.protect {
-            let managed_pub = matches!(
+            let group_protection = matches!(
                 &rule,
                 Protection::Conditional {
-                    allow_pub_cmake: true,
+                    allow_group_builds: true,
                     ..
                 }
             );
@@ -238,9 +232,8 @@ impl Paths {
                 .resolve(&expand)
                 .with_context(|| format!("protect.{key}"))?
             {
-                if managed_pub && fs::directory(&path) {
-                    ensure!(pub_runtime.is_none(), "multiple Pub runtime protections");
-                    pub_runtime = Some(path);
+                if group_protection && fs::directory(&path) {
+                    group_roots.push(path);
                 } else {
                     protected.push(path);
                 }
@@ -278,9 +271,10 @@ impl Paths {
         }
         let rules = std::sync::Arc::new(Rules::load(
             settings.discovery,
-            settings.processes,
+            ProcessNames::new(settings.processes, settings.tool_guards, settings.tools)?,
             settings.rules,
-            &settings.tools,
+            settings.presets,
+            record::load(settings.records)?,
             &expand,
         )?);
         Ok((
@@ -290,7 +284,7 @@ impl Paths {
                 roots,
                 packages,
                 protected,
-                pub_runtime,
+                group_roots,
                 external,
                 rules,
             },
@@ -300,18 +294,18 @@ impl Paths {
     pub fn inside_protected(&self, path: &Path) -> bool {
         self.protected
             .iter()
-            .chain(&self.pub_runtime)
+            .chain(&self.group_roots)
             .any(|p| path.starts_with(p))
     }
     pub fn protected(&self, path: &Path) -> bool {
-        self.pub_runtime
-            .as_ref()
-            .is_some_and(|p| path.starts_with(p) || p.starts_with(path))
-            || self.explicitly_protected(path)
+        self.group_roots.iter().any(|p| path.starts_with(p)) || self.group_build_protected(path)
     }
-    pub fn explicitly_protected(&self, path: &Path) -> bool {
-        self.protected
-            .iter()
-            .any(|p| path.starts_with(p) || p.starts_with(path))
+    pub fn group_build_protected(&self, path: &Path) -> bool {
+        // A grouped build may be below such a root, never the root or its ancestor.
+        self.group_roots.iter().any(|p| p.starts_with(path))
+            || self
+                .protected
+                .iter()
+                .any(|p| path.starts_with(p) || p.starts_with(path))
     }
 }

@@ -166,8 +166,8 @@ impl Cleaner {
         )
     }
     fn protected(&self, item: &Candidate) -> bool {
-        if item.kind == Kind::PubCmake {
-            self.paths.explicitly_protected(&item.path)
+        if item.kind == Kind::GroupBuild {
+            self.paths.group_build_protected(&item.path)
         } else {
             self.paths.protected(&item.path)
         }
@@ -277,9 +277,7 @@ impl Cleaner {
                 ) && target.starts_with(
                     item.project
                         .join(&self.paths.rules.discovery.package_sources)
-                ) && target
-                    .parent()
-                    .is_some_and(|p| fs::regular(&p.join("Cargo.toml"))),
+                ),
                 "unrecognized package layout"
             );
         }
@@ -291,37 +289,20 @@ impl Cleaner {
         }
         Ok(match item.kind {
             Kind::Cache | Kind::Tool | Kind::Declared => true,
-            Kind::Generated
-            | Kind::FlutterCache
-            | Kind::Node
-            | Kind::Flutter
-            | Kind::Dart
-            | Kind::Gradle
-            | Kind::Venv
-            | Kind::Meson => item.rule.is_some(),
-            Kind::PubCmake => discover::pub_cmake(path, &item.project),
+            Kind::Generated | Kind::Project | Kind::GroupBuild => item.rule.is_some(),
             Kind::CargoBuild => {
                 let target = item.target.as_deref().context("missing target")?;
                 rust_info(target)?;
                 path.file_name().is_some_and(|n| n == "build") && discover::cargo_build(parent)
             }
-            Kind::Cmake => discover::cmake(path, None)?.starts_with(&item.project),
-            Kind::PackageCmake => {
+            Kind::PackageBuild => {
                 let package = item.target.as_deref().context("missing package")?;
-                (fs::regular(&package.join(&self.paths.rules.discovery.package_marker))
-                    || fs::exists(&package.join(".git")))
-                    && discover::cmake(path, Some(package)).is_ok()
+                item.rule.is_some()
+                    && (fs::regular(&package.join(&self.paths.rules.discovery.package_marker))
+                        || fs::exists(&package.join(".git")))
             }
             Kind::Incremental => {
                 validate_session(path, item.target.as_deref().context("missing target")?)?;
-                true
-            }
-            Kind::Rust if !self.args.pressure => {
-                fs::regular(&parent.join("Cargo.toml"))
-                    || fs::regular(&path.join(".rustc_info.json"))
-            }
-            Kind::Rust => {
-                rust_info(path)?;
                 true
             }
             Kind::Profile => {
@@ -444,12 +425,14 @@ impl Cleaner {
                     item.path.display()
                 ));
             }
+            let sampled = item.kind == Kind::Declared
+                || (item.kind == Kind::Generated
+                    && item.rule.as_ref().is_none_or(|r| !r.spec.report_each));
             if self.args.verbose
                 || (!self.args.audit
                     && usage.bytes > 0
-                    && (!matches!(item.kind, Kind::Cache | Kind::Declared | Kind::Generated)
-                        || matches!(item.kind, Kind::Declared | Kind::Generated)
-                            && usage.bytes >= 16 * 1024 * 1024
+                    && ((!sampled && item.kind != Kind::Cache)
+                        || sampled && usage.bytes >= 16 * 1024 * 1024
                         || self.sized_count <= 10
                         || self.sized_count.is_multiple_of(1000)))
             {
@@ -458,8 +441,13 @@ impl Cleaner {
                 } else {
                     "would-remove"
                 };
+                let scope = if item.kind == Kind::PackageBuild {
+                    "package-"
+                } else {
+                    ""
+                };
                 self.progress.item(
-                    format_args!("{action} {} {}", item.kind.label(), item.path.display()),
+                    format_args!("{action} {scope}{} {}", item.label(), item.path.display()),
                     usage.bytes,
                 );
             }

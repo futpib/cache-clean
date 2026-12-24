@@ -152,13 +152,21 @@ the exact installed settings.
   a literal tool cache path with the same expansion as `[protect]`. The
   generic selector works in either scope. `root` rules run with the tool
   caches. A custom tool root under the XDG cache is reserved from ordinary
-  file-by-file cleanup. Use `tools` to tie a rule to existing tool switches.
+  file-by-file cleanup. Use `tools` to tie a rule to named tool switches.
 - `select` is a relative output path with up to eight components. A whole
   component `*` matches one level. Absolute paths, upward traversal, and
   recursive wildcards are rejected. Default output type is `directory`.
   `file` and `either` are also available. `pattern` and `exclude_pattern`
   are full matches on the selected relative path. `exclude` lists literal
   relative paths. Use single-quoted TOML strings for regular expressions.
+- `select = "."` selects the entire `at` directory. It needs a positive
+  marker on the directory or its parent. With `at = "*"` the directory
+  itself needs a marker. If several whole-directory rules match, the
+  highest `priority` wins (default 0). Ties favor a literal directory name,
+  then the first rule in alphabetical order. Set `manual_only` or
+  `pressure_only` to limit a project rule to one mode. `label` names the
+  unit in progress output. `report_each = true` shows every selected
+  generated output with a nonzero size.
 - `markers` applies to the anchor and `parent` to its parent. `require`
   applies to the selected unit. End directory markers with `/`. All listed
   markers must exist. `parent_any` and `any_marker` accept alternatives.
@@ -168,18 +176,98 @@ the exact installed settings.
   pressure-mode conditions.
 - `allow_files` restricts every file relative to the unit. Unexpected entries,
   symlinks and subdirectories preserve the entire unit. Set `allow_dirs`
-  to permit matching directories. `members` and `member_markers` require
-  every direct subdirectory to match and have the specified contents.
+  to permit matching directories. `members` requires at least one direct
+  subdirectory and matches every such name. Use `member_markers` to require
+  markers in each member, `member_files` to require a nonempty set of
+  matching regular files in each, or both. With `member_files`, loose files
+  in the unit and nested directories inside members also disqualify it.
 - `locks` lists paths to required existing lock files. `sibling_lock`
   expands `{name}` relative to the unit's parent. `block_processes` matches
   Linux process names with an optional trailing wildcard. The usual age,
   use, lock, Git, policy, filesystem and ownership checks still apply.
-- The shipped tables use adapters for structural checks such as Cargo
-  fingerprints, Maven artifacts and CMake source identity. The CMake
-  output adapter scans a bounded prefix of each line in the specified
-  manifest. Its anchored expression captures one literal relative output.
-  The cleaner never runs project commands. Unknown schemas fail before
-  cleanup. A missing marker or unsupported layout preserves that candidate.
+
+### Reusing checks
+
+A preset is a table of rule fields. A rule can name one preset and override
+individual fields. The shipped Gradle module rule uses `preset = "maven"`
+to check Maven artifacts.
+
+```toml
+[presets.maven]
+members = '[0-9a-f]{1,40}|[0-9a-f]{64}'
+member_files = '{parent}-{name}[.-].*'
+```
+
+For a version directory such as `widget/2.1`, the placeholders stand for
+the literal names `widget` and `2.1`. A file named `widget-2.1-sources.jar`
+inside a matching hash directory qualifies. An unexpected file anywhere in
+the version preserves the whole version. Older `adapter = "maven"` settings
+still resolve to this preset. The same alias works for the other former
+adapter names.
+
+### Active tools and project activity
+
+Add a process group and a guard to support a new tool. This example lets
+a daemon report its version as the argument after `--engine-version`.
+
+```toml
+[processes]
+engine = ["engine*"]
+
+[tool_guards.engine]
+processes = "engine"
+version_after = "--engine-version"
+strip_prefix = "pkg-"
+strip_suffixes = ["-full"]
+
+[rules.engine_downloads]
+root = "~/engine/downloads"
+tools = ["engine"]
+select = "*"
+```
+
+A running engine protects the whole cache when no version is known. With a
+reported version of `1.0`, both `1.0` and `pkg-1.0-full` are protected as the
+first path component under the root. Omit the version fields for a guard
+that always covers the whole cache. New guards default to enabled. Set
+`engine = false` under `[tools]` to disable rules listing it in `tools`.
+Use `block_tools = ["engine"]` to block a rule whenever any version is active,
+independently of the switch.
+
+Every rule retains a unit in direct use. Plain rules can specify additional
+checks in `activity` and replace them in pressure mode with `pressure_activity`.
+Any match blocks cleanup. The options are `project`, `parent`,
+`project_builders`, `project_build_tools`, `project_child_cwd` and
+`anchor_builders`. By default whole project directories check activity in
+the project, and individual generated outputs check builders in the project
+or anchor. The `compilers`, `build_tools` and `builders` process groups are
+cumulative in that order.
+
+### Proving generated builds and outputs
+
+A project rule can use `manifest` and `capture` in place of `select`.
+The cleaner reads a bounded prefix of each line and accepts one captured
+literal relative filename from an anchored expression. It checks that the
+manifest is unchanged before removal. It never runs project commands.
+
+Use `record` to verify a build against a text file recording the build
+directory, source directory and generator. See `[records.cmake]` in the
+[defaults](config/defaults.toml) for the required fields. Each prefix must
+occur exactly once at the start of a line. The source must be outside the
+build. The record must match the build location, source marker, proof file
+and a known backend with its expected header. A whole build rule with
+`scope = "extended"` also checks external and relocated package builds.
+
+For a grouped cache, `source_outside` names a subtree under each marked
+package. Only validated builds inside that tree with sources in the same
+package outside the tree qualify. A conditional protection can allow those
+nested builds with `allow_group_builds = true`. Explicit protections still
+win. The shipped `pub_native` rule shows the complete selector.
+
+`layout = "cargo"` uses native validation for Cargo profiles, incremental
+sessions, fingerprints and lock files. The `scope = "package"` variant
+checks package source trees. The rule supplies the anchor and markers.
+Unsupported layouts preserve the candidate.
 
 The default rules also cover validated Dart analyzer buckets, Turbopack
 compiler caches beside Next.js manifests, Yarn dependencies with a lockfile,

@@ -1,5 +1,6 @@
+pub mod record;
+
 use crate::{
-    config::Tools,
     fs,
     model::{Candidate, Kind},
 };
@@ -26,16 +27,117 @@ pub struct Discovery {
     pub build_outputs: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ToolGuard {
+    pub processes: String,
+    version_after: Option<String>,
+    strip_prefix: Option<String>,
+    #[serde(default)]
+    strip_suffixes: Vec<String>,
+}
+
+impl ToolGuard {
+    pub fn version<'a>(&self, directory: &'a str) -> &'a str {
+        let value = match &self.strip_prefix {
+            Some(prefix) => match directory.strip_prefix(prefix) {
+                Some(rest) => rest,
+                None => return directory,
+            },
+            None => directory,
+        };
+        if self.strip_suffixes.is_empty() {
+            return value;
+        }
+        self.strip_suffixes
+            .iter()
+            .find_map(|s| value.strip_suffix(s))
+            .unwrap_or(directory)
+    }
+}
+
 pub struct ProcessNames {
-    pub compilers: Vec<String>,
-    pub build_tools: Vec<String>,
-    pub builders: Vec<String>,
-    pub node: Vec<String>,
-    pub bun: Vec<String>,
-    pub dart: Vec<String>,
-    pub gradle: Vec<String>,
+    pub groups: BTreeMap<String, Vec<String>>,
+    pub guards: BTreeMap<String, ToolGuard>,
+    pub version_tokens: BTreeMap<Vec<u8>, Vec<String>>,
+    switches: BTreeMap<String, bool>,
+}
+
+fn valid_name(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+fn valid_process(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.trim_end_matches('*').contains('*')
+        && !name.ends_with("**")
+}
+impl ProcessNames {
+    pub fn new(
+        groups: BTreeMap<String, Vec<String>>,
+        guards: BTreeMap<String, ToolGuard>,
+        switches: BTreeMap<String, bool>,
+    ) -> Result<Self> {
+        ensure!(
+            groups.len() <= 128 && guards.len() <= 128,
+            "too many process groups or guards"
+        );
+        let mut version_tokens: BTreeMap<Vec<u8>, Vec<String>> = BTreeMap::new();
+        for (name, guard) in &guards {
+            ensure!(
+                valid_name(name) && groups.contains_key(&guard.processes),
+                "unknown process group for tool {name}"
+            );
+            ensure!(
+                guard.version_after.is_some()
+                    || (guard.strip_prefix.is_none() && guard.strip_suffixes.is_empty()),
+                "version stripping requires version_after"
+            );
+            if let Some(token) = &guard.version_after {
+                version_tokens
+                    .entry(token.as_bytes().to_owned())
+                    .or_default()
+                    .push(name.clone());
+            }
+            for s in guard
+                .version_after
+                .iter()
+                .chain(&guard.strip_prefix)
+                .chain(&guard.strip_suffixes)
+            {
+                ensure!(
+                    !s.is_empty() && s.len() <= 256 && !s.contains('\0'),
+                    "invalid version guard"
+                );
+            }
+        }
+        let roles = ["compilers", "build_tools", "builders"];
+        ensure!(
+            roles.iter().all(|role| groups.contains_key(*role)),
+            "missing process roles"
+        );
+        for (group, names) in &groups {
+            ensure!(valid_name(group), "invalid process group {group}");
+            ensure!(
+                names.len() <= 128 && names.iter().all(|s| valid_process(s)),
+                "invalid process list for {group}"
+            );
+        }
+        ensure!(
+            switches.keys().all(|key| guards.contains_key(key)),
+            "unknown tool switch"
+        );
+        Ok(Self {
+            groups,
+            guards,
+            version_tokens,
+            switches,
+        })
+    }
 }
 pub fn named(names: &[String], command: &str) -> bool {
     names.iter().any(|name| {
@@ -44,34 +146,32 @@ pub fn named(names: &[String], command: &str) -> bool {
     })
 }
 
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Tool {
+pub enum Layout {
+    #[default]
+    Plain,
     Cargo,
-    Npm,
-    Bun,
-    Dart,
-    Gradle,
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Adapter {
+pub enum Scope {
     #[default]
-    Generated,
-    Maven,
-    PubCmake,
-    Rust,
-    PackageRust,
-    Node,
-    Dart,
-    Flutter,
-    FlutterCache,
-    Gradle,
-    Venv,
-    Meson,
-    Cmake,
-    CmakeOutputs,
+    Project,
+    Package,
+    Extended,
+}
+
+#[derive(Deserialize, Debug, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum Activity {
+    Project,
+    Parent,
+    ProjectBuilders,
+    ProjectBuildTools,
+    ProjectChildCwd,
+    AnchorBuilders,
 }
 #[derive(Deserialize, Debug, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -85,10 +185,20 @@ enum Unit {
 #[derive(Deserialize, Debug, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Spec {
-    pub adapter: Adapter,
+    pub layout: Layout,
+    record: Option<String>,
+    pub scope: Scope,
+    pub label: Option<String>,
+    pub report_each: bool,
+    pub priority: u8,
+    pub activity: Option<Vec<Activity>>,
+    pub pressure_activity: Option<Vec<Activity>>,
+    pub pressure_only: bool,
+    pub source_outside: Option<String>,
     root: Option<String>,
     pub at: Option<String>,
-    pub tools: Vec<Tool>,
+    pub tools: Vec<String>,
+    pub block_tools: Vec<String>,
     pub block_processes: Vec<String>,
     pub manual_only: bool,
     select: String,
@@ -113,6 +223,7 @@ pub struct Spec {
     allow_dirs: Option<String>,
     members: Option<String>,
     member_markers: Vec<String>,
+    member_files: Option<String>,
     manifest: Option<String>,
     capture: Option<String>,
 }
@@ -121,6 +232,7 @@ pub struct Spec {
 pub struct Rule {
     pub id: String,
     pub spec: Spec,
+    pub record: Option<Arc<record::BuildRecord>>,
     pub root: Option<PathBuf>,
     pub locks: Vec<PathBuf>,
     pattern: Option<Regex>,
@@ -184,12 +296,25 @@ fn compile(pattern: Option<&str>, capture: bool) -> Result<Option<Regex>> {
         .transpose()
 }
 
+// Insert each literal once. A directory name containing a placeholder or
+// regex metacharacter must never become another substitution or a pattern.
+fn member_pattern(pattern: &str, parent: &str, name: &str) -> Result<Regex> {
+    let name = regex::escape(name);
+    let expanded = pattern
+        .split("{parent}")
+        .map(|part| part.replace("{name}", &name))
+        .collect::<Vec<_>>()
+        .join(&regex::escape(parent));
+    compile(Some(&expanded), false)?.context("missing member pattern")
+}
+
 impl Rules {
     pub fn load(
         discovery: Discovery,
         processes: ProcessNames,
         entries: BTreeMap<String, toml::Value>,
-        tools: &Tools,
+        presets: BTreeMap<String, toml::Table>,
+        records: record::Records,
         expand: &impl Fn(&str) -> Result<PathBuf>,
     ) -> Result<Self> {
         ensure!(entries.len() <= 128, "at most 128 discovery rules");
@@ -203,6 +328,13 @@ impl Rules {
                 "invalid cache barrier"
             );
         }
+        ensure!(presets.len() <= 128, "too many rule presets");
+        for (name, fields) in &presets {
+            ensure!(valid_name(name), "invalid preset name");
+            let _: Spec = toml::Value::Table(fields.clone())
+                .try_into()
+                .with_context(|| format!("presets.{name}"))?;
+        }
         let mut result = Self {
             discovery,
             processes,
@@ -214,25 +346,24 @@ impl Rules {
             if value.as_bool() == Some(false) {
                 continue;
             }
-            ensure!(
-                !id.is_empty()
-                    && id.len() <= 64
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-                "invalid rule name"
-            );
-            let rule = Rule::load(&id, value, expand).with_context(|| format!("rules.{id}"))?;
+            ensure!(valid_name(&id), "invalid rule name");
+            let rule = Rule::load(&id, value, &presets, &records, expand)
+                .with_context(|| format!("rules.{id}"))?;
+            for guard in rule.spec.tools.iter().chain(&rule.spec.block_tools) {
+                ensure!(
+                    result.processes.guards.contains_key(guard),
+                    "unknown tool {guard} in rules.{id}"
+                );
+            }
             if let Some(path) = &rule.root {
                 result.reserved.push(path.clone());
             }
-            if !rule.spec.tools.iter().all(|t| match t {
-                Tool::Cargo => tools.cargo,
-                Tool::Npm => tools.npm,
-                Tool::Bun => tools.bun,
-                Tool::Dart => tools.dart,
-                Tool::Gradle => tools.gradle,
-            }) {
+            if rule
+                .spec
+                .tools
+                .iter()
+                .any(|t| result.processes.switches.get(t) == Some(&false))
+            {
                 continue;
             }
             if let Some(name) = rule.spec.at.clone() {
@@ -260,15 +391,54 @@ impl Rule {
     fn load(
         id: &str,
         value: toml::Value,
+        presets: &BTreeMap<String, toml::Table>,
+        records: &record::Records,
         expand: &impl Fn(&str) -> Result<PathBuf>,
     ) -> Result<Self> {
-        let spec: Spec = value.try_into()?;
+        let mut fields = value
+            .as_table()
+            .context("expected a rule table or false")?
+            .clone();
+        // Older overrides used "adapter" to name what are now ordinary presets.
+        let preset = fields.remove("preset").or_else(|| fields.remove("adapter"));
+        let mut merged = if let Some(name) = preset {
+            presets
+                .get(name.as_str().context("expected a preset name")?)
+                .context("unknown rule preset")?
+                .clone()
+        } else {
+            toml::Table::new()
+        };
+        merged.extend(fields);
+        let spec: Spec = toml::Value::Table(merged).try_into()?;
+        let record = spec
+            .record
+            .as_ref()
+            .map(|id| {
+                records
+                    .get(id)
+                    .cloned()
+                    .with_context(|| format!("unknown build record {id}"))
+            })
+            .transpose()?;
         let root = spec.root.as_deref().map(expand).transpose()?;
         ensure!(root.is_some() != spec.at.is_some(), "choose one root or at");
-        let tool = matches!(spec.adapter, Adapter::Maven | Adapter::PubCmake);
         ensure!(
-            spec.adapter == Adapter::Generated || tool == root.is_some(),
-            "adapter has incompatible scope"
+            !spec.pressure_only || (!spec.manual_only && root.is_none()),
+            "pressure_only requires a project rule without manual_only"
+        );
+        for list in [&spec.activity, &spec.pressure_activity]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                !list.is_empty() && spec.layout == Layout::Plain && record.is_none(),
+                "activity requires a nonempty list on a plain rule"
+            );
+        }
+        ensure!(
+            spec.label.as_deref().is_none_or(valid_name),
+            "invalid output label"
         );
         if let Some(root) = &root {
             ensure!(
@@ -282,14 +452,63 @@ impl Rule {
                 "missing directory name or markers"
             );
         }
-        let selected = matches!(
-            spec.adapter,
-            Adapter::Generated | Adapter::PubCmake | Adapter::FlutterCache | Adapter::Maven
+        let whole = spec.select == ".";
+        let selected = !whole && !spec.select.is_empty();
+        ensure!(
+            spec.manifest.is_some() == spec.capture.is_some()
+                && spec.manifest.is_some() == spec.select.is_empty(),
+            "choose select or both manifest and capture"
         );
         ensure!(
-            selected == !spec.select.is_empty(),
-            "select required only for a relative output rule"
+            spec.manifest.is_none() || (root.is_none() && !spec.markers.is_empty()),
+            "manifest outputs require a project marker"
         );
+        ensure!(
+            !whole
+                || (root.is_none()
+                    && (!spec.markers.is_empty()
+                        || !spec.parent.is_empty()
+                        || !spec.parent_any.is_empty()
+                        || !spec.any_marker.is_empty())),
+            "select = '.' needs a project anchor and a marker"
+        );
+        ensure!(
+            spec.priority == 0 || whole,
+            "priority applies only to whole directories"
+        );
+        ensure!(
+            match spec.scope {
+                Scope::Project => true,
+                Scope::Package => whole && spec.layout == Layout::Cargo,
+                Scope::Extended => whole && record.is_some(),
+            },
+            "incompatible discovery scope"
+        );
+        let grouped = root.is_some() && record.is_some();
+        ensure!(
+            match spec.layout {
+                Layout::Cargo => whole && record.is_none(),
+                Layout::Plain => record.is_none() || whole || grouped || spec.manifest.is_some(),
+            },
+            "incompatible layout and selector"
+        );
+        ensure!(
+            grouped == spec.source_outside.is_some(),
+            "grouped builds require source_outside"
+        );
+        if let Some(tree) = &spec.source_outside {
+            ensure!(
+                relative(tree)
+                    && !tree.contains('*')
+                    && spec.select.starts_with(&format!("*/{tree}/"))
+                    && !spec.group_markers.is_empty()
+                    && !spec.require.is_empty()
+                    && spec.unit == Unit::Directory
+                    && spec.sibling_lock.is_none()
+                    && spec.locks.is_empty(),
+                "grouped builds need a marked group, nested tree and output markers"
+            );
+        }
         if selected {
             ensure!(
                 relative(&spec.select)
@@ -324,23 +543,25 @@ impl Rule {
             );
         }
         ensure!(
-            spec.block_processes
-                .iter()
-                .all(|s| !s.is_empty() && s.len() <= 64 && !s.trim_end_matches('*').contains('*')),
+            spec.block_processes.iter().all(|s| valid_process(s)),
             "invalid process name"
         );
         ensure!(
-            spec.members.is_some() == !spec.member_markers.is_empty(),
-            "members require member_markers"
+            spec.members.is_some()
+                == (!spec.member_markers.is_empty() || spec.member_files.is_some()),
+            "members need member_markers or member_files"
         );
+        ensure!(
+            spec.members.is_none() || (spec.unit == Unit::Directory && spec.manifest.is_none()),
+            "members require directory units"
+        );
+        if let Some(pattern) = &spec.member_files {
+            ensure!(pattern.len() <= 512, "member_files exceeds 512 bytes");
+            member_pattern(pattern, "parent", "name")?;
+        }
         ensure!(
             spec.allow_dirs.is_none() || spec.allow_files.is_some(),
             "allow_dirs requires allow_files"
-        );
-        ensure!(
-            spec.manifest.is_some() == spec.capture.is_some()
-                && (spec.adapter == Adapter::CmakeOutputs) == spec.manifest.is_some(),
-            "expected manifest and capture only for manifest outputs"
         );
         ensure!(
             spec.select.starts_with("*/")
@@ -364,11 +585,6 @@ impl Rule {
             "selection options need a selector"
         );
         ensure!(
-            spec.adapter != Adapter::PubCmake
-                || (spec.sibling_lock.is_none() && spec.locks.is_empty()),
-            "Pub builds use native validation"
-        );
-        ensure!(
             !spec.manual_only || root.is_none(),
             "manual_only applies to project rules"
         );
@@ -379,6 +595,7 @@ impl Rule {
             .collect::<Result<_>>()?;
         Ok(Self {
             id: id.into(),
+            record,
             root,
             locks,
             pattern: compile(spec.pattern.as_deref(), false)?,
@@ -389,6 +606,12 @@ impl Rule {
             capture: compile(spec.capture.as_deref(), true)?,
             spec,
         })
+    }
+    pub fn whole(&self) -> bool {
+        self.spec.select == "."
+    }
+    pub fn manifest(&self) -> bool {
+        self.spec.manifest.is_some()
     }
     pub fn matches(&self, base: &Path) -> bool {
         let parent = base.parent().unwrap_or(base);
@@ -460,7 +683,10 @@ impl Rule {
                     return Ok(true);
                 }
                 if rest.is_empty() {
-                    if rule.selected(base, &path) {
+                    if rule.selected(base, &path)
+                        && (rule.spec.member_files.is_none()
+                            || rule.valid_members(&path).unwrap_or(false))
+                    {
                         return emit(path);
                     }
                 } else if fs::directory(&path) && !fs::exists(&path.join(".git")) {
@@ -495,9 +721,70 @@ impl Rule {
             meta.is_file() && files.is_match(s)
         }
     }
+    fn valid_members(&self, unit: &Path) -> Result<bool> {
+        let Some(members) = &self.members else {
+            return Ok(true);
+        };
+        let files = if let Some(pattern) = &self.spec.member_files {
+            let component = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+            let name = component(unit).context("invalid unit name")?;
+            let parent = unit
+                .parent()
+                .and_then(component)
+                .context("invalid parent name")?;
+            Some(member_pattern(pattern, &parent, &name)?)
+        } else {
+            None
+        };
+        let mut found = false;
+        let valid = fs::for_children(unit, |dir| {
+            if !fs::directory(&dir) {
+                return Ok(files.is_none() && fs::regular(&dir));
+            }
+            found = true;
+            if !dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| members.is_match(s))
+                || !marked(&dir, &self.spec.member_markers)
+            {
+                return Ok(false);
+            }
+            let Some(files) = &files else { return Ok(true) };
+            let mut populated = false;
+            let valid = fs::for_children(&dir, |file| {
+                populated = true;
+                Ok(fs::regular(&file)
+                    && file
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| files.is_match(name)))
+            })?;
+            Ok(valid && populated)
+        })?;
+        Ok(found && valid)
+    }
+    pub fn group_build(&self, path: &Path, package: &Path) -> bool {
+        // Only a nested build with a source inside this group and outside
+        // its output tree qualifies for the runtime protection exception.
+        let (Some(tree), Some(record)) = (&self.spec.source_outside, &self.record) else {
+            return false;
+        };
+        let tree = package.join(tree);
+        path.starts_with(&tree)
+            && path != tree
+            && record
+                .source(path, None)
+                .is_ok_and(|source| source.starts_with(package) && !source.starts_with(tree))
+    }
     pub fn verify(&self, item: &Candidate, pressure: bool) -> Result<bool> {
-        let base = item.target.as_deref().unwrap_or(&item.path);
-        if !self.matches(base) || (!self.spec.select.is_empty() && !self.selected(base, &item.path))
+        let base = if item.kind == Kind::PackageBuild {
+            &item.path
+        } else {
+            item.target.as_deref().unwrap_or(&item.path)
+        };
+        if !self.matches(base)
+            || (!self.whole() && !self.manifest() && !self.selected(base, &item.path))
         {
             return Ok(false);
         }
@@ -515,23 +802,18 @@ impl Rule {
         {
             return Ok(false);
         }
-        if self.spec.adapter == Adapter::Maven && !crate::discover::maven(&item.path)? {
+        if !self.valid_members(&item.path)? {
             return Ok(false);
         }
-        if let Some(rx) = &self.members {
-            let mut found = false;
-            let valid = fs::for_children(&item.path, |p| {
-                if !fs::directory(&p) {
-                    return Ok(fs::regular(&p));
+        if let Some(record) = &self.record {
+            match item.kind {
+                Kind::PackageBuild => {
+                    let owner = item.target.as_deref().context("missing package")?;
+                    record.source(base, Some(owner))?;
                 }
-                found = true;
-                Ok(p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|s| rx.is_match(s))
-                    && marked(&p, &self.spec.member_markers))
-            })?;
-            if !found || !valid {
-                return Ok(false);
+                Kind::GroupBuild => return Ok(self.group_build(&item.path, &item.project)),
+                _ if !record.source(base, None)?.starts_with(&item.project) => return Ok(false),
+                _ => {}
             }
         }
         if let Some(name) = &self.spec.manifest {
@@ -541,7 +823,6 @@ impl Rule {
             )?;
             return Ok(fs::regular(&item.path)
                 && item.manifest == Some(stamp(&file.metadata()?))
-                && crate::discover::cmake(base, None).is_ok()
                 && self.same_tree(base, &item.path));
         }
         Ok(true)
@@ -631,6 +912,8 @@ mod tests {
         let rule = Arc::new(Rule::load(
             "cmake_archives",
             config["rules"]["cmake_archives"].clone(),
+            &config["presets"].clone().try_into()?,
+            &record::load(config["records"].clone().try_into()?)?,
             &|_| unreachable!(),
         )?);
         let build = root.join("build");

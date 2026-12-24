@@ -1,11 +1,11 @@
 use crate::{
     external, fs, index,
     model::{Candidate, Kind},
-    rules::{ProcessNames, Rules, Tool, named},
+    rules::{Activity, ProcessNames, Rules, named},
 };
 use anyhow::{Result, ensure};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     fs::File,
     hash::{Hash, Hasher},
     io::Read,
@@ -95,13 +95,9 @@ pub struct Processes {
     builders: Bloom,
     build_tools: Bloom,
     child_cwds: Bloom,
-    cargo: bool,
-    node: bool,
-    bun: bool,
-    dart: bool,
-    gradle: bool,
-    versions: Vec<String>,
-    commands: std::collections::BTreeSet<String>,
+    running: BTreeSet<String>,
+    versions: BTreeSet<(String, String)>,
+    commands: BTreeSet<String>,
     overflow: bool,
     refreshed: Instant,
 }
@@ -113,12 +109,8 @@ impl Processes {
             builders: Bloom::new(1024 * 1024),
             build_tools: Bloom::new(256 * 1024),
             child_cwds: Bloom::new(256 * 1024),
-            cargo: false,
-            node: false,
-            bun: false,
-            dart: false,
-            gradle: false,
-            versions: Vec::new(),
+            running: BTreeSet::new(),
+            versions: BTreeSet::new(),
             commands: Default::default(),
             overflow: false,
             refreshed: Instant::now(),
@@ -156,14 +148,14 @@ impl Processes {
         } else {
             self.commands.insert(command.clone());
         }
-        let compiler = named(&names.compilers, &command);
-        self.cargo |= compiler;
-        self.node |= named(&names.node, &command);
-        self.bun |= named(&names.bun, &command);
-        self.dart |= named(&names.dart, &command);
-        self.gradle |= named(&names.gradle, &command);
-        let tool = compiler || named(&names.build_tools, &command);
-        let builder = tool || named(&names.builders, &command);
+        let compiler = named(&names.groups["compilers"], &command);
+        let tool = compiler || named(&names.groups["build_tools"], &command);
+        let builder = tool || named(&names.groups["builders"], &command);
+        for (id, guard) in &names.guards {
+            if named(&names.groups[&guard.processes], &command) {
+                self.running.insert(id.clone());
+            }
+        }
         let cwd = match std::fs::read_link(process.join("cwd")) {
             Ok(cwd) => cwd,
             Err(_) => return Ok(()),
@@ -177,17 +169,24 @@ impl Processes {
         }
         if !own {
             let arguments = proc_bytes(&process.join("cmdline"))?;
-            let mut next_version = false;
+            let mut version_for: &[String] = &[];
             for arg in arguments.split(|b| *b == 0) {
-                if next_version && !arg.is_empty() {
-                    if self.versions.len() < 256 && arg.len() <= 128 {
-                        self.versions.push(String::from_utf8_lossy(arg).into());
-                    } else {
-                        self.overflow = true;
+                if !arg.is_empty() {
+                    for id in version_for {
+                        if self.versions.len() < 256 && arg.len() <= 128 {
+                            self.versions
+                                .insert((id.clone(), String::from_utf8_lossy(arg).into()));
+                        } else {
+                            self.overflow = true;
+                        }
                     }
                 }
-                next_version = arg == b"org.gradle.launcher.daemon.bootstrap.GradleDaemon";
-                let value = if arg.starts_with(b"-D") {
+                version_for = names
+                    .version_tokens
+                    .get(arg)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let value = if arg.starts_with(b"-") {
                     arg.splitn(2, |b| *b == b'=').nth(1).unwrap_or(arg)
                 } else {
                     arg
@@ -261,46 +260,63 @@ impl Processes {
             }) {
                 return true;
             }
-            for tool in &rule.spec.tools {
-                if (*tool == Tool::Cargo && self.cargo)
-                    || (*tool == Tool::Npm && self.node)
-                    || (*tool == Tool::Bun && self.bun)
-                    || (*tool == Tool::Dart && self.dart)
-                {
+            for id in &rule.spec.block_tools {
+                if self.running.contains(id) || self.versions.iter().any(|(tool, _)| tool == id) {
                     return true;
                 }
-                if *tool == Tool::Gradle {
-                    let version = item
-                        .path
-                        .strip_prefix(&item.project)
-                        .ok()
-                        .and_then(|p| p.components().next())
-                        .map(|c| c.as_os_str().to_string_lossy())
-                        .unwrap_or_default();
-                    let version = version
-                        .strip_prefix("gradle-")
-                        .and_then(|v| v.strip_suffix("-bin").or_else(|| v.strip_suffix("-all")))
-                        .unwrap_or(&version);
-                    if self.versions.iter().any(|v| v == version)
-                        || self.gradle && self.versions.is_empty()
-                    {
+            }
+            for id in &rule.spec.tools {
+                let guard = &rules.processes.guards[id];
+                let mut versions = self
+                    .versions
+                    .iter()
+                    .filter(|(tool, _)| tool == id)
+                    .peekable();
+                if versions.peek().is_none() {
+                    if self.running.contains(id) {
                         return true;
                     }
+                    continue;
                 }
+                let Some(directory) = item
+                    .path
+                    .strip_prefix(&item.project)
+                    .ok()
+                    .and_then(|p| p.components().next())
+                    .and_then(|c| c.as_os_str().to_str())
+                else {
+                    return true;
+                };
+                let version = guard.version(directory);
+                if versions.any(|(_, v)| v == version) {
+                    return true;
+                }
+            }
+            let activity = if pressure {
+                rule.spec
+                    .pressure_activity
+                    .as_ref()
+                    .or(rule.spec.activity.as_ref())
+            } else {
+                rule.spec.activity.as_ref()
+            };
+            if let Some(checks) = activity {
+                return checks.iter().any(|check| match check {
+                    Activity::Project => self.active.contains(&item.project),
+                    Activity::Parent => item.path.parent().is_some_and(|p| self.active.contains(p)),
+                    Activity::ProjectBuilders => self.builders.contains(&item.project),
+                    Activity::ProjectBuildTools => self.build_tools.contains(&item.project),
+                    Activity::ProjectChildCwd => self.child_cwds.contains(&item.project),
+                    Activity::AnchorBuilders => item
+                        .target
+                        .as_ref()
+                        .is_some_and(|base| self.builders.contains(base)),
+                });
             }
         }
         match item.kind {
             Kind::Incremental => self.compilers.contains(&item.project),
             Kind::Profile | Kind::CargoBuild => self.build_tools.contains(&item.project),
-            Kind::FlutterCache => {
-                self.build_tools.contains(&item.project) || self.gradle || !self.versions.is_empty()
-            }
-            Kind::PubCmake => {
-                self.dart
-                    || self.gradle
-                    || !self.versions.is_empty()
-                    || self.active.contains(&item.project)
-            }
             Kind::Declared
                 if item.path.extension().is_some_and(|ext| {
                     rules
@@ -311,11 +327,6 @@ impl Processes {
                 }) =>
             {
                 self.build_tools.contains(&item.project)
-            }
-            Kind::Flutter | Kind::Dart if pressure => {
-                self.active.contains(item.path.parent().unwrap())
-                    || self.builders.contains(&item.project)
-                    || self.child_cwds.contains(&item.project)
             }
             Kind::Generated => {
                 self.builders.contains(&item.project)

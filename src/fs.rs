@@ -243,7 +243,7 @@ pub fn require_duplicate(path: &Path, meta: &Metadata, keep: &Path) -> Result<()
 }
 
 pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let file = open(path, libc::O_RDONLY | libc::O_NOATIME)?;
+    let file = open(path, libc::O_RDONLY | libc::O_NOATIME | libc::O_NONBLOCK)?;
     ensure!(
         file.metadata()?.is_file(),
         "not a regular file: {}",

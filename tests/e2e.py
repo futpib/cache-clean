@@ -433,6 +433,92 @@ yay = false
         self.assertFalse(artifact.exists())
         self.assertTrue(lock.exists())
 
+    def test_maven_versions_are_all_or_nothing(self):
+        self.file(".gradle/caches/modules-2/modules-2.lock", "")
+        root = ".gradle/caches/modules-2/files-2.1/org.example/"
+        valid = [self.file(root + f"a+b.(x)/1.0+[test]/{digest}/a+b.(x)-1.0+[test]{suffix}")
+                 for digest, suffix in (("a", ".jar"), ("b"*40, "-sources.jar"), ("c"*64, ".pom"))]
+        invalid = [self.file(root + name) for name in (
+            "ab+/1.0/def/abb-1.0.jar", "b/1.1/abc/b-1x1.jar", "c/2/abc/c-20.jar",
+            "d/3/abc/d-3.jar", "d/3/abc/private", "e/4/abc/e-4.jar/extra", "f/5/file",
+            "g/6/" + "a"*41 + "/g-6.jar", "h/7/ABC/h-7.jar", "i/8/abc/i-8.jar")]
+        invalid.extend(self.home / root / name for name in ("j/9", "k/1/abc", "i/8/def"))
+        for path in invalid[-3:]:
+            path.mkdir(parents=True)
+        link = self.home / root / "l/2/abc/l-2.jar"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(invalid[0])
+        self.age()
+        self.run_clean("--apply")
+        self.assertFalse(any(p.exists() for p in valid))
+        self.assertTrue(link.is_symlink())
+        for path in invalid:
+            self.assertTrue(path.exists(), path)
+
+    def test_custom_member_template_and_legacy_adapter(self):
+        self.file(".config/cache-clean/config.toml", r"""
+[presets.bundles]
+members = 'part-[0-9]+'
+member_files = '{name}__{parent}\.bin'
+[rules.bundles]
+root = "~/bundles"
+preset = "bundles"
+select = "*/*"
+[rules.legacy]
+root = "~/legacy"
+adapter = "maven"
+select = "*/*"
+""")
+        good = self.file("bundles/w.{name}/x+{parent}/part-2/x+{parent}__w.{name}.bin")
+        bad = self.file("bundles/w./x+/part-2/xxx__wx.bin")
+        old = self.file("legacy/widget/42/a/widget-42.jar")
+        keep = self.file("legacy/widget/43/b/widget-42.jar")
+        self.age()
+        self.run_clean("--apply")
+        self.assertFalse(good.exists() or old.exists())
+        self.assertTrue(bad.exists() and keep.exists())
+
+    def test_versioned_process_guards(self):
+        config = self.file(".config/cache-clean/config.toml", """
+[processes]
+engine = ["engine*"]
+[tool_guards.engine]
+processes = "engine"
+version_after = "--engine-version"
+strip_prefix = "pkg-"
+strip_suffixes = ["-full"]
+[rules.dist]
+root = "~/dist"
+tools = ["engine"]
+select = "*"
+[rules.shared]
+root = "~/shared"
+select = "*"
+block_tools = ["engine"]
+""")
+        active = self.file("dist/pkg-1.0-full/data")
+        other = self.file("dist/pkg-2.0-full/data")
+        self.age()
+        config.write_text(config.read_text() + "\n[tools]\nengine = false\n")
+        self.run_clean("--apply")
+        self.assertTrue(active.exists() and other.exists())
+        config.write_text(config.read_text().replace("engine = false", "engine = true"))
+        running = self.sleeping_tool("engine1", "/")
+        self.run_clean("--apply")
+        self.assertTrue(active.exists() and other.exists())
+        running.terminate()
+        running.wait()
+        shared = self.file("shared/common/data")
+        wrappers = [self.file(f".gradle/wrapper/dists/gradle-2.0-{kind}/archive") for kind in ("bin", "all")]
+        idle = self.file(".gradle/wrapper/dists/gradle-1.0-all/archive")
+        self.age()
+        self.sleeping_tool("daemon", "/", "--engine-version", "1.0",
+                           "org.gradle.launcher.daemon.bootstrap.GradleDaemon", "2.0")
+        self.run_clean("--apply")
+        self.assertTrue(active.exists() and shared.exists())
+        self.assertTrue(all(p.exists() for p in wrappers))
+        self.assertFalse(other.exists() or idle.exists())
+
     def test_tool_caches_and_cargo_locks(self):
         self.file(".cargo/.package-cache", "")
         self.file(".cargo/.package-cache-mutate", "")
@@ -782,6 +868,13 @@ yay = false
         self.age()
         self.pressure_external("--apply", "--protect", str(self.home / ".pub-cache"))
         self.assertTrue(build.exists())
+        config = self.file(".config/cache-clean/config.toml", f"""
+[protect]
+nested = {{ path = "{build}/CMakeFiles", allow_group_builds = true }}
+""")
+        self.pressure_external("--apply")
+        self.assertTrue(build.exists())
+        config.unlink()
         self.pressure_external("--apply")
         self.assertFalse(build.exists())
         self.assertTrue(all(p.exists() for p in (source, app, unrelated)))
@@ -902,13 +995,129 @@ block_processes = ["codegen*"]
         self.assertFalse(units[0].exists())
         self.assertTrue(all(p.exists() for p in units[1:] + [elsewhere, config]))
 
+    def test_whole_project_preset_priority_and_pressure_activity(self):
+        self.file(".config/cache-clean/config.toml", """
+[presets.output]
+at = "compiled"
+parent = ["project.ini"]
+select = "."
+label = "fallback"
+[rules.fallback]
+preset = "output"
+[rules.preferred]
+preset = "output"
+label = "object-tree"
+priority = 5
+pressure_only = true
+pressure_activity = ["project_build_tools"]
+""")
+        target = self.file("code/example/compiled/object")
+        self.file("code/example/project.ini")
+        keep = self.file("code/other/compiled/source")
+        self.age()
+        self.assertIn("would-remove fallback ", self.run_clean())
+        self.assertIn("would-remove object-tree ", self.run_clean(pressure=True, expected=1))
+        self.sleeping_tool("reader", self.code / "example")
+        self.run_clean("--apply")
+        self.assertTrue(target.exists())
+        builder = self.sleeping_tool("ninja", self.code / "example")
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertTrue(target.exists())
+        builder.terminate()
+        builder.wait()
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertFalse(target.exists())
+        self.assertTrue(keep.exists())
+
+    def test_custom_build_records_require_unique_paths_and_generated_files(self):
+        config = self.file(".config/cache-clean/config.toml", r"""
+[records.compiler]
+file = "paths"
+header = "Compiler metadata"
+build_prefix = "out "
+source_prefix = "src "
+generator_prefix = "format "
+source_marker = "project.txt"
+proof_file = "stamp"
+proof_contains = "compiler 1"
+backends = { local = "tasks" }
+backend_header = "# generated\n"
+[rules.compiled]
+at = "compiled"
+markers = ["paths"]
+select = "."
+record = "compiler"
+""")
+        def fixture(name):
+            root = self.code / name
+            build = root / "compiled"
+            self.file(root / "project.txt")
+            self.file(build / "stamp", "created by compiler 1")
+            self.file(build / "tasks", "# generated\nrun\n")
+            self.file(build / "paths", f"Compiler metadata\nout {build}\nsrc {root}\nformat local\n")
+            return build
+
+        good = fixture("good")
+        bad = [fixture(f"case-{i}") for i in range(9)]
+        for build, extra in zip(bad[:3], ("format local", "src /", "out /")):
+            paths = build / "paths"
+            paths.write_text(paths.read_text() + extra + "\n")
+        paths = bad[3] / "paths"
+        paths.write_text(paths.read_text().replace("format local", "format unknown"))
+        (bad[4] / "tasks").write_text("hand-written")
+        (bad[5] / "stamp").unlink()
+        (bad[6] / "project.txt").touch()
+        for path in (bad[7] / "stamp", bad[8] / "tasks"):
+            path.unlink()
+            os.mkfifo(path)
+        moved = fixture("moved")
+        (moved / "paths").write_text((good / "paths").read_text())
+        self.age()
+        original = config.read_text()
+        for before, after in (("out ", "src "), ('"tasks"', '"../tasks"'), ('record = "compiler"', 'record = "typo"')):
+            config.write_text(original.replace(before, after))
+            self.run_clean("--apply", expected=2)
+            self.assertTrue(good.exists())
+        config.write_text(original)
+        self.run_clean("--apply")
+        self.assertFalse(good.exists())
+        self.assertTrue((good.parent / "project.txt").exists())
+        self.assertTrue(all(path.exists() for path in bad + [moved]))
+
+    def test_manifest_outputs_without_native_layout(self):
+        self.file(".config/cache-clean/config.toml", r"""
+[rules.listed]
+at = "artifacts"
+markers = ["outputs.list"]
+manifest = "outputs.list"
+capture = '^output ([a-zA-Z0-9_./+-]+\.obj) '
+""")
+        base = "code/project/artifacts/"
+        manifest = self.file(base + "outputs.list", "output obj/a.obj ok\noutput ../b.obj ok\n"
+                             "output sub/c.obj ok\noutput /d.obj ok\n")
+        good = self.file(base + "obj/a.obj")
+        keep = [self.file("code/project/b.obj"), self.file(base + "obj/b.obj"),
+                self.file(base + "sub/c.obj"), self.file(base + "sub/.git/HEAD"), manifest]
+        self.age()
+        self.run_clean("--apply")
+        self.assertFalse(good.exists())
+        self.assertTrue(all(path.exists() for path in keep))
+
     def test_invalid_discovery_rules_fail_before_cleanup(self):
         keep = self.file(".cache/app/disposable")
         self.age()
         for line in ('select = "../outside"', 'select = "/outside"', 'select = "**/nested"',
                      'select = ".git"', 'select = ""', 'select = "*"\npattern = "["',
                      'select = "*"\nrequire = ["../outside"]', 'select = "*"\nunknown = true',
-                     'select = "*"\nsibling_lock = "../{name}"', 'adapter = "unknown"'):
+                     'select = "*"\nsibling_lock = "../{name}"', 'adapter = "unknown"',
+                     'select = "."', 'select = "*"\ntools = ["missing"]',
+                     'select = "*"\nblock_tools = ["missing"]', 'select = "*"\nactivity = []',
+                     'select = "*"\nmanual_only = true\npressure_only = true',
+                     'select = "*"\nmembers = ".*"\nmember_files = "["',
+                     'select = "*"\nmember_files = "{name}"', 'select = "*"\nlayout = "cargo"',
+                     'select = "*"\n[tool_guards.x]\nprocesses = "missing"',
+                     'select = "*"\n[tool_guards.x]\nprocesses = "builders"\nstrip_prefix = "x"',
+                     'select = "."\nmarkers = ["test"]\nlayout = "cargo"\nactivity = ["project"]'):
             with self.subTest(rule=line):
                 self.file(".config/cache-clean/config.toml", '[rules.invalid]\nat = "app"\n' + line)
                 self.run_clean("--apply", expected=2)

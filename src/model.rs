@@ -10,20 +10,12 @@ pub enum Kind {
     Tool,
     Declared,
     Generated,
-    Rust,
     Profile,
     CargoBuild,
     Incremental,
-    Node,
-    Venv,
-    Cmake,
-    PackageCmake,
-    PubCmake,
-    FlutterCache,
-    Flutter,
-    Dart,
-    Gradle,
-    Meson,
+    Project,
+    PackageBuild,
+    GroupBuild,
 }
 impl Kind {
     pub fn label(self) -> &'static str {
@@ -32,20 +24,12 @@ impl Kind {
             Self::Tool => "tool",
             Self::Declared => "declared",
             Self::Generated => "generated",
-            Self::Rust => "rust",
             Self::CargoBuild => "cargo-build",
             Self::Profile => "rust-profile",
             Self::Incremental => "incremental",
-            Self::Node => "node",
-            Self::Venv => "venv",
-            Self::Cmake => "cmake",
-            Self::PackageCmake => "package-cmake",
-            Self::PubCmake => "pub-cmake",
-            Self::FlutterCache => "flutter-cache",
-            Self::Flutter => "flutter",
-            Self::Dart => "dart",
-            Self::Gradle => "gradle",
-            Self::Meson => "meson",
+            Self::Project => "project",
+            Self::PackageBuild => "build",
+            Self::GroupBuild => "group-build",
         }
     }
 }
@@ -79,6 +63,18 @@ impl Candidate {
             rule: None,
             manifest: None,
         }
+    }
+    pub fn label(&self) -> &str {
+        if matches!(
+            self.kind,
+            Kind::Profile | Kind::CargoBuild | Kind::Incremental
+        ) {
+            return self.kind.label();
+        }
+        self.rule
+            .as_ref()
+            .and_then(|r| r.spec.label.as_deref())
+            .unwrap_or(self.kind.label())
     }
     pub fn key(&self) -> (i64, &Path) {
         (self.usage.used, &self.path)
