@@ -751,6 +751,19 @@ yay = false
         self.assertTrue((nested / "debug/deps/artifact").exists())
         self.assertTrue(fresh.exists())
 
+    def test_large_cleanup_does_not_refresh_its_own_cargo_profile(self):
+        target, session = self.rust()
+        self.age()
+        # These files become eligible between session and profile cleanup.
+        timestamp = time.time() - 4 * 86400
+        for i in range(1030):
+            entry = self.file(f".cache/examples/{i}/old")
+            os.utime(entry, (timestamp, timestamp))
+        output = self.run_clean("--apply", pressure=True, expected=1)
+        self.assertFalse(session.exists())
+        self.assertFalse(entry.exists())
+        self.assertFalse((target / "debug/deps/artifact").exists(), output)
+
     def test_retry_cooldown(self):
         self.run_clean("--apply", "--retry-after", "300", pressure=True, expected=1)
         output = self.run_clean("--apply", "--retry-after", "300", pressure=True, expected=1)

@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::{BinaryHeap, HashSet, VecDeque},
+    collections::{BinaryHeap, HashMap, HashSet},
     fs::{File, OpenOptions},
     io::Write,
     os::{
@@ -43,7 +43,7 @@ pub fn run(args: Args) -> Result<i32> {
 }
 
 struct ParentStamp {
-    path: PathBuf,
+    identity: (u64, u64),
     observed: i64,
     original: i64,
 }
@@ -61,7 +61,7 @@ struct Cleaner {
     inherited: Bloom,
     removed: Bloom,
     removed_count: u64,
-    parents: VecDeque<ParentStamp>,
+    parents: HashMap<PathBuf, ParentStamp>,
     inventories: [Option<Vec<Candidate>>; 2],
     inventoried: [bool; 2],
     skipped: Skipped,
@@ -104,7 +104,7 @@ impl Cleaner {
             inherited: guard::inherited_files(),
             removed: Bloom::new(2 * 1024 * 1024),
             removed_count: 0,
-            parents: VecDeque::new(),
+            parents: HashMap::new(),
             inventories: [None, None],
             inventoried: [false; 2],
             skipped: Skipped::default(),
@@ -199,16 +199,7 @@ impl Cleaner {
                     "retained descendant"
                 );
             }
-            let mut modified = ns(metadata.mtime(), metadata.mtime_nsec());
-            if self.args.pressure
-                && metadata.is_dir()
-                && let Some(stamp) = self
-                    .parents
-                    .iter()
-                    .find(|s| s.path == path && s.observed == modified)
-            {
-                modified = stamp.original;
-            }
+            let modified = self.original_mtime(path, metadata);
             let used = if self.args.pressure && metadata.is_file() {
                 modified.max(ns(metadata.atime(), metadata.atime_nsec()))
             } else {
@@ -400,29 +391,19 @@ impl Cleaner {
             {
                 ensure!(discover::maven(&item.path)?, "unrecognized Maven artifacts");
             }
-            let parent_times = if self.args.apply && self.args.pressure {
-                self.remember_parents(&item.path)
-            } else {
-                Vec::new()
-            };
             if self.args.apply {
+                let parent = self.remember_parent(scope, item.kind);
                 fs::remove(
                     &item.path,
                     (usage.dev, usage.ino),
                     !matches!(item.kind, Kind::Cache | Kind::Incremental),
                 )?;
-                for (path, original) in parent_times {
-                    if let Ok(meta) = std::fs::metadata(&path) {
-                        if self.parents.len() == 1024 {
-                            self.parents.pop_front();
-                        }
-                        self.parents.retain(|s| s.path != path);
-                        self.parents.push_back(ParentStamp {
-                            path,
-                            observed: ns(meta.mtime(), meta.mtime_nsec()),
-                            original,
-                        });
-                    }
+                if let Some(mut stamp) = parent
+                    && let Ok(meta) = std::fs::symlink_metadata(scope)
+                    && stamp.identity == (meta.dev(), meta.ino())
+                {
+                    stamp.observed = ns(meta.mtime(), meta.mtime_nsec());
+                    self.parents.insert(scope.into(), stamp);
                 }
             } else if let Some(free) = &mut self.projected {
                 *free = free.saturating_add(usage.bytes);
@@ -466,22 +447,34 @@ impl Cleaner {
         }
         Ok(())
     }
-    fn remember_parents(&self, path: &Path) -> Vec<(PathBuf, i64)> {
-        path.ancestors()
-            .skip(1)
-            .take_while(|p| *p != self.paths.home && p.starts_with(&self.paths.home))
-            .filter_map(|p| {
-                std::fs::metadata(p).ok().map(|m| {
-                    let time = ns(m.mtime(), m.mtime_nsec());
-                    let original = self
-                        .parents
-                        .iter()
-                        .find(|s| s.path == p && s.observed == time)
-                        .map_or(time, |s| s.original);
-                    (p.to_path_buf(), original)
-                })
-            })
-            .collect()
+    fn original_mtime(&self, path: &Path, meta: &std::fs::Metadata) -> i64 {
+        let time = ns(meta.mtime(), meta.mtime_nsec());
+        if meta.is_dir()
+            && let Some(stamp) = self.parents.get(path)
+            && stamp.identity == (meta.dev(), meta.ino())
+            && stamp.observed == time
+        {
+            return stamp.original;
+        }
+        time
+    }
+    fn remember_parent(&self, path: &Path, kind: Kind) -> Option<ParentStamp> {
+        // Only the immediate parent changes when removing a unit. Keep early
+        // session timestamps until profile cleanup, even after large batches.
+        if !self.args.pressure
+            || kind == Kind::Cache
+            || path == self.paths.home
+            || !path.starts_with(&self.paths.home)
+            || (self.parents.len() >= 1024 && !self.parents.contains_key(path))
+        {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some(ParentStamp {
+            identity: (meta.dev(), meta.ino()),
+            original: self.original_mtime(path, &meta),
+            observed: ns(meta.mtime(), meta.mtime_nsec()),
+        })
     }
     fn prepare_inventory(&mut self, mode: Mode, index: usize) -> Result<()> {
         if self.inventoried[index] {
