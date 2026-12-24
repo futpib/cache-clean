@@ -199,6 +199,49 @@ impl Drop for Dir {
         }
     }
 }
+// Compare the actual files with bounded memory. Do not make an old candidate
+// look recently used, or trust a comparison if either path changed meanwhile.
+pub fn require_duplicate(path: &Path, meta: &Metadata, keep: &Path) -> Result<()> {
+    fn stamp(m: &Metadata) -> (u64, u64, u64, i64, i64) {
+        (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec())
+    }
+    let original = std::fs::symlink_metadata(keep)?;
+    ensure!(
+        meta.is_file()
+            && original.is_file()
+            && meta.uid() == uid()
+            && original.uid() == uid()
+            && meta.dev() == original.dev()
+            && meta.ino() != original.ino()
+            && meta.nlink() == 1
+            && meta.len() == original.len(),
+        "invalid duplicate or retained original"
+    );
+    let flags = libc::O_RDONLY | libc::O_NOATIME | libc::O_NONBLOCK;
+    let mut left = open(path, flags)?;
+    let mut right = open(keep, flags)?;
+    ensure!(
+        stamp(&left.metadata()?) == stamp(meta) && stamp(&right.metadata()?) == stamp(&original),
+        "duplicate changed before comparison"
+    );
+    let mut a = vec![0; 64 * 1024];
+    let mut b = vec![0; a.len()];
+    let mut remaining = meta.len();
+    while remaining != 0 {
+        let len = remaining.min(a.len() as u64) as usize;
+        left.read_exact(&mut a[..len])?;
+        right.read_exact(&mut b[..len])?;
+        ensure!(a[..len] == b[..len], "different from retained original");
+        remaining -= len as u64;
+    }
+    ensure!(
+        stamp(&std::fs::symlink_metadata(path)?) == stamp(meta)
+            && stamp(&std::fs::symlink_metadata(keep)?) == stamp(&original),
+        "duplicate changed during comparison"
+    );
+    Ok(())
+}
+
 pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let file = open(path, libc::O_RDONLY | libc::O_NOATIME)?;
     ensure!(

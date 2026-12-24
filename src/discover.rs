@@ -218,16 +218,12 @@ impl Discover {
             let decision = if !external {
                 self.rules.state(path, meta.is_dir())?
             } else {
-                crate::policy::Decision {
-                    state: None,
-                    selects: false,
-                    files: false,
-                }
+                crate::policy::Decision::default()
             };
             if !external
                 && !matches!(mode, Mode::Incremental)
                 && path != root
-                && decision.state == Some(true)
+                && (decision.state == Some(true) || decision.duplicate.is_some())
                 && !fs::lock_name(path)
                 && (meta.is_dir() || meta.is_file())
             {

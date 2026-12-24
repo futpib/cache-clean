@@ -14,6 +14,7 @@ const MAX_FILES: usize = 32;
 type Stamp = (u64, i64, i64, u64);
 struct Rules {
     matcher: Gitignore,
+    duplicates: Gitignore,
     root: PathBuf,
     branches: Option<HashSet<String>>,
     file_parents: Option<Gitignore>,
@@ -22,7 +23,7 @@ impl Rules {
     // A positive rule can require discovery inside a build directory.
     // Only narrow anchored, literal first components. Ambiguity scans more.
     fn selects(&self, dir: &Path) -> bool {
-        self.matcher.num_ignores() != 0
+        (self.matcher.num_ignores() != 0 || self.duplicates.num_ignores() != 0)
             && self.branches.as_ref().is_none_or(|branches| {
                 dir.strip_prefix(&self.root)
                     .ok()
@@ -49,9 +50,10 @@ struct Context {
     rules: Vec<Arc<Rules>>,
     inherited: Option<bool>,
 }
-#[derive(Clone, Copy)]
+#[derive(Default)]
 pub struct Decision {
     pub state: Option<bool>,
+    pub duplicate: Option<PathBuf>,
     pub selects: bool,
     pub files: bool,
 }
@@ -94,11 +96,13 @@ impl Policies {
         }
         let contents = fs::text(&path, MAX_BYTES)?;
         let mut builder = GitignoreBuilder::new(directory);
+        let mut duplicates = GitignoreBuilder::new(directory);
         let mut branches = Some(HashSet::new());
         let mut parents = Some(GitignoreBuilder::new(directory));
         let mut count = 0;
         for line in contents.lines() {
-            if line.is_empty() || line.starts_with('#') {
+            let duplicate = line.strip_prefix("# cache-clean: duplicate ");
+            if line.is_empty() || (line.starts_with('#') && duplicate.is_none()) {
                 continue;
             }
             count += 1;
@@ -106,7 +110,33 @@ impl Policies {
                 count <= MAX_RULES && line.len() <= fs::MAX_PATH,
                 "cleanup policy exceeds matching bounds"
             );
-            builder.add_line(Some(path.clone()), line)?;
+            // Older versions see a comment, never an unconditional removal.
+            // Store the retained file as the source of the matching glob.
+            let line = if let Some(spec) = duplicate {
+                let (pattern, keep) = spec
+                    .split_once(" = ")
+                    .ok_or_else(|| anyhow::anyhow!("invalid duplicate policy"))?;
+                for name in [pattern, keep] {
+                    ensure!(
+                        name.starts_with('/')
+                            && name[1..]
+                                .split('/')
+                                .all(|part| !matches!(part, "" | "." | "..")),
+                        "invalid duplicate path"
+                    );
+                }
+                ensure!(
+                    !keep.contains(['*', '?', '[', '{', '\\']),
+                    "expected a literal retained path"
+                );
+                let keep = directory.join(&keep[1..]);
+                fs::check_path(&keep)?;
+                duplicates.add_line(Some(keep), pattern)?;
+                pattern
+            } else {
+                builder.add_line(Some(path.clone()), line)?;
+                line
+            };
             if line.starts_with('!') {
                 continue;
             }
@@ -143,6 +173,7 @@ impl Policies {
         }
         let rules = Arc::new(Rules {
             matcher: builder.build()?,
+            duplicates: duplicates.build()?,
             root: directory.into(),
             branches,
             file_parents: parents.map(|b| b.build()).transpose()?,
@@ -161,8 +192,7 @@ impl Policies {
         if path.file_name().is_some_and(|n| n == fs::POLICY) {
             return Ok(Decision {
                 state: Some(false),
-                selects: false,
-                files: false,
+                ..Decision::default()
             });
         }
         let parent = path.parent().unwrap_or(Path::new("/"));
@@ -187,8 +217,22 @@ impl Policies {
             });
         }
         let context = self.context.as_ref().unwrap();
+        let state = matching(&context.rules, path, is_dir, context.inherited);
+        let duplicate = if is_dir || state == Some(false) {
+            None
+        } else {
+            context.rules.iter().rev().find_map(|rules| {
+                rules
+                    .duplicates
+                    .matched(path, false)
+                    .inner()?
+                    .from()
+                    .map(Path::to_owned)
+            })
+        };
         Ok(Decision {
-            state: matching(&context.rules, path, is_dir, context.inherited),
+            state,
+            duplicate,
             selects: is_dir && context.rules.iter().any(|r| r.selects(path)),
             files: is_dir && context.rules.iter().any(|r| r.files(path)),
         })

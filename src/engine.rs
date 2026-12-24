@@ -150,7 +150,7 @@ impl Cleaner {
             self.paths.protected(&item.path)
         }
     }
-    fn inspect(&mut self, item: &Candidate, fresh_policy: bool) -> Result<Usage> {
+    fn inspect(&mut self, item: &Candidate, preflight: bool) -> Result<Usage> {
         self.progress.check("inspect", &item.path);
         ensure!(
             !self.protected(item) && !self.was_removed(&item.path),
@@ -170,12 +170,16 @@ impl Cleaner {
         } else {
             meta.dev()
         };
-        if fresh_policy {
+        if preflight && self.args.apply {
             self.rules.refresh();
         }
-        let state = self.rules.state(&item.path, meta.is_dir())?.state;
+        let decision = self.rules.state(&item.path, meta.is_dir())?;
+        let state = decision.state;
         ensure!(
-            state != Some(false) && (item.kind != Kind::Declared || state == Some(true)),
+            state != Some(false)
+                && (item.kind != Kind::Declared
+                    || state == Some(true)
+                    || decision.duplicate.is_some()),
             "retained by cleanup policy"
         );
         let mut usage = Usage {
@@ -199,9 +203,10 @@ impl Cleaner {
                     .is_none_or(|n| n != fs::POLICY && n != ".git"),
                 "protected descendant"
             );
-            if state != Some(true) {
+            if state != Some(true) && path != item.path {
+                let child = self.rules.state(path, metadata.is_dir())?;
                 ensure!(
-                    self.rules.state(path, metadata.is_dir())?.state != Some(false),
+                    child.state != Some(false) && child.duplicate.is_none(),
                     "retained descendant"
                 );
             }
@@ -220,6 +225,13 @@ impl Cleaner {
             }
             Ok(Visit::Descend)
         })?;
+        if preflight && let Some(keep) = decision.duplicate {
+            ensure!(
+                !self.was_removed(&keep) && self.rules.state(&keep, false)?.state == Some(false),
+                "duplicate requires a retained original"
+            );
+            fs::require_duplicate(&item.path, &meta, &keep)?;
+        }
         Ok(usage)
     }
     fn valid(&self, item: &Candidate) -> Result<bool> {
@@ -357,7 +369,7 @@ impl Cleaner {
             ensure!(!self.git.tracked(&item.path, scope)?, "Git tracked");
             let _locks = self.locks(&item)?;
             ensure!(self.valid(&item)?, "unrecognized build");
-            let usage = self.inspect(&item, self.args.apply)?;
+            let usage = self.inspect(&item, true)?;
             if let Some(previous) = selected {
                 ensure!(
                     usage.dev == previous.dev

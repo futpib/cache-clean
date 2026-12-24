@@ -100,6 +100,24 @@ to preview a proposed set of rules. An audit never applies changes, runs
 Docker cleanup or updates retry state. It exits successfully after a complete
 scan regardless of the watermarks. Estimates exclude hard links.
 
+### Removing duplicate files
+
+A project can select copies of an explicitly retained file in `.cache-clean`.
+For example, keep a template and remove identical working copies with
+
+```gitignore
+!/template/input.bin
+# cache-clean: duplicate /runs/*/input.bin = /template/input.bin
+```
+
+Both paths start at the policy directory. The left side is a file glob.
+The right side is a literal path protected by a `!` rule. The cleaner
+compares file contents before counting or deleting a copy. Missing, changed,
+symlinked or unprotected originals keep the copy. Both files must belong to
+the current user and share a filesystem. The copy must have a single link.
+Older versions ignore the directive as a comment. Keep the parent directory
+out of unconditional removal rules, which select entire trees.
+
 ### Adding a rule
 
 Add a named table under `[rules]` in the user TOML. This example selects only

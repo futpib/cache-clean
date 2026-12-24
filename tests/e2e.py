@@ -301,6 +301,51 @@ yay = false
             self.assertFalse(path.exists(), str(path))
         self.assertTrue((self.code / "cmake/source/CMakeLists.txt").exists())
 
+    def test_conditional_duplicates_require_protected_equal_files(self):
+        self.file("code/.cache-clean", """
+!/original/
+!/copies/keep
+# cache-clean: duplicate /copies/* = /original/source
+# cache-clean: duplicate /other/* = /unprotected
+# cache-clean: duplicate /linked/* = /original/link
+""")
+        content = b"x" * 131072 + b"!"
+        source = self.file("code/original/source", content)
+        same = self.file("code/copies/same", content)
+        link = self.code / "original/link"
+        link.symlink_to(source)
+        kept = [source, self.file("code/copies/keep", content),
+                self.file("code/copies/different", content[:-1] + b"?"),
+                self.file("code/copies/short", b"short"),
+                self.file("code/copies/folder/content", content),
+                self.file("code/other/copy", content), self.file("code/unprotected", content),
+                self.file("code/linked/copy", content)]
+        self.age()
+        preview = self.run_clean("--audit", "-v", pressure=True)
+        self.assertIn("eligible declared: 1 unit(s)", preview)
+        self.assertIn(f"would-remove declared {same}", preview)
+        self.assertEqual(same.stat().st_atime_ns, source.stat().st_atime_ns)
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertFalse(same.exists())
+        self.assertTrue(all(path.exists() for path in kept))
+
+    def test_duplicate_rechecks_original_and_rejects_unsafe_policy(self):
+        policy = self.file("code/.cache-clean", "!/source\n# cache-clean: duplicate /data/copy = /source\n")
+        copy = self.file("code/data/copy", "same")
+        source = self.file("code/source", "same")
+        self.age()
+        self.assertIn(f"would-remove declared {copy}", self.run_clean())
+        source.write_text("diff")
+        self.run_clean("--apply")
+        self.assertTrue(copy.exists())
+        source.unlink()
+        self.run_clean("--apply")
+        self.assertTrue(copy.exists())
+        self.file("outside", "same")
+        policy.write_text("/data/copy\n# cache-clean: duplicate /data/copy = /../outside\n")
+        self.run_clean("--apply")
+        self.assertTrue(copy.exists())
+
     def test_tracked_files_and_embedded_repositories(self):
         subprocess.run(["git", "init", "-q", str(self.home)], check=True)
         tracked = self.file(".cache/tracked")
