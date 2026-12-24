@@ -59,6 +59,7 @@ struct Cleaner {
     rules: Policies,
     git: Git,
     processes: Option<Processes>,
+    declared_batch: Option<(PathBuf, usize)>,
     inherited: Bloom,
     removed: Bloom,
     removed_count: u64,
@@ -103,6 +104,7 @@ impl Cleaner {
             rules: Policies::new(),
             git: Git::new(),
             processes: None,
+            declared_batch: None,
             inherited: guard::inherited_files(),
             removed: Bloom::new(2 * 1024 * 1024),
             removed_count: 0,
@@ -142,6 +144,26 @@ impl Cleaner {
             .as_ref()
             .unwrap()
             .busy(item, self.args.pressure, &self.paths.rules))
+    }
+    fn busy_before_removal(&mut self, item: &Candidate) -> Result<bool> {
+        // A policy may select thousands of sibling files. Share one process
+        // snapshot for a short batch, still subject to the normal time limit.
+        let batch = self.declared_batch.take();
+        if self.args.apply && item.kind == Kind::Declared && fs::regular(&item.path) {
+            let parent = item.path.parent().context("no parent")?;
+            let (dir, count) = batch
+                .filter(|(dir, count)| dir == parent && *count < 128)
+                .unwrap_or_else(|| (parent.to_owned(), 0));
+            let busy = self.busy(item, count == 0)?;
+            if !busy {
+                self.declared_batch = Some((dir, count + 1));
+            }
+            return Ok(busy);
+        }
+        self.busy(
+            item,
+            self.args.apply && !matches!(item.kind, Kind::Cache | Kind::Incremental),
+        )
     }
     fn protected(&self, item: &Candidate) -> bool {
         if item.kind == Kind::PubCmake {
@@ -358,13 +380,7 @@ impl Cleaner {
             return Ok(());
         }
         let result = (|| -> Result<()> {
-            ensure!(
-                !self.busy(
-                    &item,
-                    self.args.apply && !matches!(item.kind, Kind::Cache | Kind::Incremental)
-                )?,
-                "in use"
-            );
+            ensure!(!self.busy_before_removal(&item)?, "in use");
             let scope = item.path.parent().unwrap();
             ensure!(!self.git.tracked(&item.path, scope)?, "Git tracked");
             let _locks = self.locks(&item)?;

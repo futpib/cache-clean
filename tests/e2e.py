@@ -346,6 +346,15 @@ yay = false
         self.run_clean("--apply")
         self.assertTrue(copy.exists())
 
+    def test_declared_sibling_batches_preserve_live_files(self):
+        self.file("code/.cache-clean", "/output/*.raw\n")
+        files = [self.file(f"code/output/{number}.raw") for number in range(300)]
+        self.age()
+        with files[140].open("rb"):
+            self.sleeping_tool("reader", "/", str(files[270]))
+            self.run_clean("--apply")
+        self.assertEqual([i for i, path in enumerate(files) if path.exists()], [140, 270])
+
     def test_tracked_files_and_embedded_repositories(self):
         subprocess.run(["git", "init", "-q", str(self.home)], check=True)
         tracked = self.file(".cache/tracked")

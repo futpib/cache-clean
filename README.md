@@ -118,6 +118,10 @@ the current user and share a filesystem. The copy must have a single link.
 Older versions ignore the directive as a comment. Keep the parent directory
 out of unconditional removal rules, which select entire trees.
 
+When applying project rules, up to 128 consecutive regular files in one
+directory can share the process snapshot for up to one second. Each file
+still gets its own policy, tracking, lock, age and identity checks.
+
 ### Adding a rule
 
 Add a named table under `[rules]` in the user TOML. This example selects only
