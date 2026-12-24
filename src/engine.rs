@@ -487,17 +487,30 @@ impl Cleaner {
         if self.inventoried[index] {
             return Ok(());
         }
-        let mut items = Vec::new();
-        let mut overflow = false;
+        // After an exhausted attempt both inventories are usually needed.
+        // Share discovery only. Selection and preflight still run at each stage.
+        let mode = if mode == Mode::Incremental && self.leaves.retry() {
+            Mode::Inventory
+        } else {
+            mode
+        };
+        let classes = if mode == Mode::Inventory {
+            0..=1
+        } else {
+            index..=index
+        };
+        for i in classes.clone() {
+            self.inventories[i] = Some(Vec::new());
+        }
         let mut discovery = Discover::new(self.paths.clone(), self.args.verbose);
         discovery.leaves = std::mem::take(&mut self.leaves);
         let before = discovery.leaves.hits;
         log("discovering build units (bounded inventory)");
         discovery.scan(mode, &mut |item| {
-            if !overflow {
+            let slot = &mut self.inventories[usize::from(item.kind != Kind::Incremental)];
+            if let Some(items) = slot {
                 if items.len() == MAX_INVENTORY {
-                    items.clear();
-                    overflow = true;
+                    *slot = None;
                 } else {
                     items.push(item);
                 }
@@ -509,12 +522,13 @@ impl Cleaner {
             "skipped listings of {} unchanged leaf directories",
             self.leaves.hits - before
         ));
-        self.inventoried[index] = true;
-        if overflow {
-            log("build inventory bound reached; using streaming discovery for this class");
-        } else {
-            log(format_args!("discovered {} build unit(s)", items.len()));
-            self.inventories[index] = Some(items);
+        for i in classes {
+            self.inventoried[i] = true;
+            if let Some(items) = &self.inventories[i] {
+                log(format_args!("discovered {} build unit(s)", items.len()));
+            } else {
+                log("build inventory bound reached; using streaming discovery for this class");
+            }
         }
         Ok(())
     }
@@ -622,7 +636,7 @@ impl Cleaner {
         }
         let identity = serde_json::json!([self.filesystem, self.low, self.high]);
         let state_path = self.retry_path();
-        if let Ok(bytes) = fs::read(&state_path, 65536)
+        if let Ok(bytes) = fs::read(&state_path, 256 * 1024)
             && let Ok(state) = serde_json::from_slice::<serde_json::Value>(&bytes)
         {
             let elapsed = (self.now as f64 - state["started"].as_f64().unwrap_or(0.0)).max(0.0);

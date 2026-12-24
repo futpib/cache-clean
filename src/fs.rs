@@ -264,7 +264,10 @@ pub struct Leaves {
     pub hits: u64,
 }
 impl Leaves {
-    const MAX: usize = 2600;
+    const MAX: usize = 10240;
+    pub fn retry(&self) -> bool {
+        !self.previous.is_empty()
+    }
     pub fn restore(&mut self, keys: &[serde_json::Value]) {
         self.previous
             .extend(keys.iter().take(Self::MAX).filter_map(|v| v.as_u64()));

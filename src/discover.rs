@@ -16,6 +16,7 @@ pub enum Mode {
     Caches,
     Incremental,
     Builds,
+    Inventory,
     ManualBuilds,
 }
 pub struct Discover {
@@ -48,7 +49,7 @@ impl Discover {
                     self.builds(&root, mode, false, false, emit)?;
                 }
                 if self.paths.external {
-                    if mode == Mode::Builds
+                    if matches!(mode, Mode::Builds | Mode::Inventory)
                         && self.paths.tools.dart
                         && self.paths.tools.gradle
                         && let Err(error) = self.pub_builds(emit)
@@ -269,7 +270,17 @@ impl Discover {
             return Ok(());
         }
         let device = std::fs::metadata(root)?.dev();
+        let mut incremental_only: Option<PathBuf> = None;
         self.leaves.walk(root, device, &mut |path, meta| {
+            let mut mode = if incremental_only
+                .as_ref()
+                .is_some_and(|p| path.starts_with(p))
+            {
+                Mode::Incremental
+            } else {
+                incremental_only = None;
+                mode
+            };
             self.progress.check("scan builds", path);
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             if name == ".git"
@@ -304,7 +315,13 @@ impl Discover {
                     return Ok(Visit::Stop);
                 }
                 if !fs::exists(&path.join(fs::POLICY)) {
-                    return Ok(Visit::Prune);
+                    if mode != Mode::Inventory || !meta.is_dir() {
+                        return Ok(Visit::Prune);
+                    }
+                    // A declared directory replaces its build descendants,
+                    // but its incremental sessions still have an earlier stage.
+                    incremental_only = Some(path.into());
+                    mode = Mode::Incremental;
                 }
             }
             if !meta.is_dir() {
@@ -330,7 +347,7 @@ impl Discover {
                     .take_while(|p| p.starts_with(root))
                     .find(|p| fs::regular(&p.join("PKGBUILD")) && parent.starts_with(p.join("src")))
             {
-                if !self_rust(path, owner, mode == Mode::Incremental, emit)? {
+                if !self_rust(path, owner, mode, emit)? {
                     return Ok(Visit::Stop);
                 }
                 return Ok(Visit::Prune);
@@ -345,7 +362,7 @@ impl Discover {
                         if !emit(Candidate::new(Kind::Rust, path.into(), project))? {
                             return Ok(Visit::Stop);
                         }
-                    } else if !self_rust(path, &project, mode == Mode::Incremental, emit)? {
+                    } else if !self_rust(path, &project, mode, emit)? {
                         return Ok(Visit::Stop);
                     }
                     return Ok(if decision.selects {
@@ -405,7 +422,7 @@ impl Discover {
             }
             if let Some(kind) = kind {
                 if !matches!(mode, Mode::Incremental) {
-                    if mode == Mode::Builds
+                    if matches!(mode, Mode::Builds | Mode::Inventory)
                         && matches!(kind, Kind::Dart | Kind::Flutter)
                         && !flutter_caches(parent, path, kind, &self.paths.home, emit)?
                     {
@@ -547,14 +564,14 @@ pub fn cargo_build(profile: &Path) -> bool {
 fn self_rust(
     target: &Path,
     project: &Path,
-    incremental: bool,
+    mode: Mode,
     emit: &mut impl FnMut(Candidate) -> Result<bool>,
 ) -> Result<bool> {
     fn profile(
         path: &Path,
         target: &Path,
         project: &Path,
-        incremental: bool,
+        mode: Mode,
         emit: &mut impl FnMut(Candidate) -> Result<bool>,
     ) -> Result<bool> {
         if !fs::regular(&path.join(".cargo-lock")) {
@@ -565,17 +582,21 @@ fn self_rust(
         if !standard && !split_profile(path) {
             return Ok(true);
         }
-        if incremental {
+        if matches!(mode, Mode::Incremental | Mode::Inventory) {
             let root = path.join("incremental");
-            if fs::directory(&root) {
-                return dirs(&root, |krate| {
+            if fs::directory(&root)
+                && !dirs(&root, |krate| {
                     dirs(&krate, |session| {
                         let mut item = Candidate::new(Kind::Incremental, session, project.into());
                         item.target = Some(target.into());
                         emit(item)
                     })
-                });
+                })?
+            {
+                return Ok(false);
             }
+        }
+        if mode == Mode::Incremental {
             Ok(true)
         } else {
             if !standard && !fs::directory(&path.join("build")) {
@@ -591,11 +612,11 @@ fn self_rust(
         }
     }
     dirs(target, |child| {
-        if !profile(&child, target, project, incremental, emit)? {
+        if !profile(&child, target, project, mode, emit)? {
             return Ok(false);
         }
         dirs(&child, |nested| {
-            profile(&nested, target, project, incremental, emit)
+            profile(&nested, target, project, mode, emit)
         })
     })
 }

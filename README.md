@@ -151,10 +151,13 @@ The summary identifies units that could not be measured.
 
 Discovery checks which branches and filenames a positive policy could select.
 When only subdirectories matter it skips ordinary files. After an exhausted
-pressure run with `--retry-after`, the optional retry record holds up to 2,600
+pressure run with `--retry-after`, the optional retry record holds up to 10,240
 fingerprints of large directories with no subdirectories. On a retry within
 24 hours, matching device, inode, size and timestamps can save a directory
 listing. The cleaner checks the current policy and build markers first.
+With a saved inventory of these fingerprints, a retry collects incremental
+sessions and other builds in one walk. Their cleanup stages, age limits and
+preflight checks remain separate.
 This optimization cannot select anything for deletion. A missing retry
 record simply causes a full scan.
 

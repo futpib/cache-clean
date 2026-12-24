@@ -727,6 +727,30 @@ yay = false
         self.assertFalse((self.code / "bench/data/frame-0.png").exists())
         self.assertTrue((self.code / "bench/data/frame-1.png").exists())
 
+    def test_retry_shares_discovery_but_keeps_cleanup_stages(self):
+        for i in range(64):
+            self.file(f"code/frames/frame-{i}")
+        args = ("--apply", "--retry-after", "1")
+        self.run_clean(*args, pressure=True, expected=1)
+        state = self.home / "state/cache-clean/pressure.json"
+        data = json.loads(state.read_text())
+        self.assertTrue(data["leaves"])
+        data["started"] -= 5
+        state.write_text(json.dumps(data))
+        self.file("code/.cache-clean", "/bundle/\n")
+        target, session = self.rust()
+        nested, nested_session = self.rust("bundle/nested")
+        self.age()
+        fresh = self.file("code/bundle/ongoing")
+        output = self.run_clean(*args, pressure=True, expected=1)
+        self.assertEqual(output.count("discovering build units"), 1, output)
+        self.assertLess(output.index("removed incremental"), output.index("removed rust-profile"))
+        self.assertFalse(session.exists())
+        self.assertFalse(nested_session.exists())
+        self.assertFalse((target / "debug/deps/artifact").exists())
+        self.assertTrue((nested / "debug/deps/artifact").exists())
+        self.assertTrue(fresh.exists())
+
     def test_retry_cooldown(self):
         self.run_clean("--apply", "--retry-after", "300", pressure=True, expected=1)
         output = self.run_clean("--apply", "--retry-after", "300", pressure=True, expected=1)
