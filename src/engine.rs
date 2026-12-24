@@ -7,6 +7,7 @@ use crate::{
     guard::{self, Bloom, Git, Processes},
     model::{Candidate, Kind, Progress, Usage, human, log, now},
     policy::Policies,
+    report::Skipped,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -63,6 +64,8 @@ struct Cleaner {
     parents: VecDeque<ParentStamp>,
     inventories: [Option<Vec<Candidate>>; 2],
     inventoried: [bool; 2],
+    skipped: Skipped,
+    leaves: fs::Leaves,
     progress: Progress,
     now: i64,
     projected: Option<u64>,
@@ -104,6 +107,8 @@ impl Cleaner {
             parents: VecDeque::new(),
             inventories: [None, None],
             inventoried: [false; 2],
+            skipped: Skipped::default(),
+            leaves: fs::Leaves::default(),
             progress: Progress::new(verbose),
             now: now(),
             projected: None,
@@ -135,10 +140,17 @@ impl Cleaner {
             .unwrap()
             .busy(item, self.args.pressure))
     }
+    fn protected(&self, item: &Candidate) -> bool {
+        if item.kind == Kind::PubCmake {
+            self.paths.explicitly_protected(&item.path)
+        } else {
+            self.paths.protected(&item.path)
+        }
+    }
     fn inspect(&mut self, item: &Candidate, fresh_policy: bool) -> Result<Usage> {
         self.progress.check("inspect", &item.path);
         ensure!(
-            !self.paths.protected(&item.path) && !self.was_removed(&item.path),
+            !self.protected(item) && !self.was_removed(&item.path),
             "protected or already selected"
         );
         let meta = std::fs::symlink_metadata(&item.path)?;
@@ -228,8 +240,37 @@ impl Cleaner {
     fn valid(&self, item: &Candidate) -> Result<bool> {
         let path = &item.path;
         let parent = path.parent().context("missing parent")?;
+        if matches!(
+            item.kind,
+            Kind::Profile | Kind::Incremental | Kind::CargoBuild
+        ) && self
+            .paths
+            .packages
+            .iter()
+            .any(|root| item.project.starts_with(root))
+        {
+            let target = item.target.as_deref().context("missing package target")?;
+            ensure!(
+                fs::regular(&item.project.join("PKGBUILD"))
+                    && target.starts_with(item.project.join("src"))
+                    && target
+                        .parent()
+                        .is_some_and(|p| fs::regular(&p.join("Cargo.toml"))),
+                "unrecognized package layout"
+            );
+        }
         Ok(match item.kind {
             Kind::Cache | Kind::Tool | Kind::Declared => true,
+            Kind::PubCmake => discover::pub_cmake(path, &item.project),
+            Kind::FlutterCache => discover::flutter_cache(
+                path,
+                item.target.as_deref().context("missing Flutter root")?,
+            ),
+            Kind::CargoBuild => {
+                let target = item.target.as_deref().context("missing target")?;
+                rust_info(target)?;
+                path.file_name().is_some_and(|n| n == "build") && discover::cargo_build(parent)
+            }
             Kind::Cmake => discover::cmake(path, None)?.starts_with(&item.project),
             Kind::PackageCmake => {
                 let package = item.target.as_deref().context("missing package")?;
@@ -250,7 +291,7 @@ impl Cleaner {
             }
             Kind::Profile => {
                 let target = item.target.as_deref().context("missing target")?;
-                profile(path, target)?;
+                profile(path, target, false)?;
                 let sessions = path.join("incremental");
                 if fs::exists(&sessions) {
                     validate_sessions(&sessions, target)?;
@@ -269,7 +310,15 @@ impl Cleaner {
                         .iter()
                         .any(|n| fs::regular(&parent.join(n))))
             }
-            Kind::Flutter | Kind::Dart => fs::regular(&parent.join("pubspec.yaml")),
+            Kind::Flutter | Kind::Dart => {
+                ensure!(
+                    !(self.args.pressure
+                        && item.kind == Kind::Flutter
+                        && fs::exists(&path.join("web"))),
+                    "deployed web build"
+                );
+                fs::regular(&parent.join("pubspec.yaml"))
+            }
             Kind::Gradle => discover::gradle(parent),
             Kind::Venv => !self.args.pressure && fs::regular(&path.join("pyvenv.cfg")),
             Kind::Meson => {
@@ -283,19 +332,22 @@ impl Cleaner {
         for lock in &item.locks {
             locks.add(lock)?;
         }
-        if item.kind == Kind::Incremental {
-            let root = item
-                .path
-                .parent()
-                .and_then(Path::parent)
-                .context("invalid incremental path")?;
-            locks.add(
-                &root
-                    .parent()
-                    .context("missing profile")?
-                    .join(".cargo-lock"),
-            )?;
-            locks.add(&session_lock(&item.path)?)?;
+        if matches!(item.kind, Kind::Incremental | Kind::CargoBuild) {
+            let profile = if item.kind == Kind::Incremental {
+                locks.add(&session_lock(&item.path)?)?;
+                item.path
+                    .ancestors()
+                    .nth(3)
+                    .context("invalid incremental path")?
+            } else {
+                item.path.parent().context("missing Cargo profile")?
+            };
+            for name in fs::CARGO_LOCKS {
+                let path = profile.join(name);
+                if name == ".cargo-lock" || fs::exists(&path) {
+                    locks.add(&path)?;
+                }
+            }
         }
         if item.kind != Kind::Cache {
             let device = std::fs::symlink_metadata(&item.path)?.dev();
@@ -387,7 +439,8 @@ impl Cleaner {
                 self.build_bytes = self.build_bytes.saturating_add(usage.bytes);
             }
             if self.args.verbose
-                || item.kind != Kind::Cache
+                || !matches!(item.kind, Kind::Cache | Kind::Declared)
+                || item.kind == Kind::Declared && usage.bytes >= 16 * 1024 * 1024
                 || self.count <= 10
                 || self.count.is_multiple_of(1000)
             {
@@ -407,6 +460,9 @@ impl Cleaner {
         })();
         if let Err(error) = result {
             self.progress.detail(&error.to_string(), &item.path);
+            if self.args.pressure && Some(&age) == self.ages.last() {
+                self.skipped.record(&item, &error.to_string());
+            }
         }
         Ok(())
     }
@@ -434,6 +490,8 @@ impl Cleaner {
         let mut items = Vec::new();
         let mut overflow = false;
         let mut discovery = Discover::new(self.paths.clone(), self.args.verbose);
+        discovery.leaves = std::mem::take(&mut self.leaves);
+        let before = discovery.leaves.hits;
         log("discovering build units (bounded inventory)");
         discovery.scan(mode, &mut |item| {
             if !overflow {
@@ -446,6 +504,11 @@ impl Cleaner {
             }
             Ok(true)
         })?;
+        self.leaves = discovery.leaves;
+        log(format_args!(
+            "skipped listings of {} unchanged leaf directories",
+            self.leaves.hits - before
+        ));
         self.inventoried[index] = true;
         if overflow {
             log("build inventory bound reached; using streaming discovery for this class");
@@ -462,7 +525,7 @@ impl Cleaner {
         cursor: &Option<(i64, PathBuf)>,
         batch: &mut BinaryHeap<Candidate>,
     ) -> Result<bool> {
-        if self.was_removed(&item.path) || self.paths.protected(&item.path) {
+        if self.was_removed(&item.path) || self.protected(&item) {
             return Ok(true);
         }
         let result = (|| -> Result<()> {
@@ -488,6 +551,9 @@ impl Cleaner {
         })();
         if let Err(error) = result {
             self.progress.detail(&error.to_string(), &item.path);
+            if cursor.is_none() && Some(&age) == self.ages.last() {
+                self.skipped.record(&item, &error.to_string());
+            }
         }
         Ok(true)
     }
@@ -550,7 +616,7 @@ impl Cleaner {
             let _ = std::fs::remove_file(self.retry_path());
         }
     }
-    fn retry_ready(&self) -> bool {
+    fn retry_ready(&mut self) -> bool {
         if !self.args.apply || self.args.retry_after == 0 {
             return true;
         }
@@ -567,8 +633,25 @@ impl Cleaner {
                 ));
                 return false;
             }
+            if state["identity"] == identity
+                && elapsed < 86400.0
+                && let Some(keys) = state["leaves"].as_array()
+            {
+                self.leaves.restore(keys);
+            }
         }
-        let record = serde_json::json!({"identity": identity, "started": self.now});
+        self.write_retry(false);
+        true
+    }
+    fn write_retry(&self, exhausted: bool) {
+        if !self.args.apply || self.args.retry_after == 0 {
+            return;
+        }
+        let state_path = self.retry_path();
+        let mut record = serde_json::json!({"identity": [self.filesystem, self.low, self.high], "started": self.now});
+        if exhausted {
+            record["leaves"] = serde_json::json!(self.leaves.current);
+        }
         let temporary = state_path.with_file_name(format!(".pressure.{}.tmp", std::process::id()));
         let result = (|| -> Result<()> {
             std::fs::create_dir_all(state_path.parent().unwrap())?;
@@ -589,7 +672,6 @@ impl Cleaner {
                 "retry state unavailable ({error}); continuing cleanup without persistent backoff"
             ));
         }
-        true
     }
     fn run(&mut self) -> Result<i32> {
         if self.args.docker_only {
@@ -711,7 +793,14 @@ impl Cleaner {
             ));
             self.stage(&[Mode::Builds], *age)?;
         }
+        self.skipped
+            .report(self.device, &self.removed, &mut self.progress);
         let final_space = self.free()?;
+        log(format_args!(
+            "selected {} of caches and {} of build artifacts",
+            human(self.cache_bytes),
+            human(self.build_bytes)
+        ));
         log(format_args!(
             "{} available {}; {} removal(s)",
             if self.args.apply {
@@ -723,6 +812,7 @@ impl Cleaner {
             self.count
         ));
         if final_space < self.high {
+            self.write_retry(true);
             log("target unmet; protected data retained");
             Ok(1)
         } else {
@@ -782,13 +872,13 @@ fn rust_info(target: &Path) -> Result<()> {
     );
     Ok(())
 }
-fn profile(path: &Path, target: &Path) -> Result<()> {
+fn profile(path: &Path, target: &Path, incremental: bool) -> Result<()> {
     let depth = path.strip_prefix(target)?.components().count();
     ensure!(
         (1..=2).contains(&depth)
             && fs::regular(&path.join(".cargo-lock"))
-            && fs::directory(&path.join("deps"))
-            && fs::directory(&path.join(".fingerprint")),
+            && ((fs::directory(&path.join("deps")) && fs::directory(&path.join(".fingerprint")))
+                || (incremental && discover::split_profile(path))),
         "unrecognized Rust profile"
     );
     rust_info(target)
@@ -826,7 +916,7 @@ fn validate_session(path: &Path, target: &Path) -> Result<()> {
         root.file_name().is_some_and(|n| n == "incremental"),
         "invalid incremental path"
     );
-    profile(root.parent().context("missing profile")?, target)?;
+    profile(root.parent().context("missing profile")?, target, true)?;
     let name = krate
         .file_name()
         .context("missing crate name")?

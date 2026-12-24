@@ -8,6 +8,7 @@ mod guard;
 mod index;
 mod model;
 mod policy;
+mod report;
 
 use clap::Parser;
 

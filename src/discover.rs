@@ -21,6 +21,7 @@ pub enum Mode {
 pub struct Discover {
     pub paths: Paths,
     pub progress: Progress,
+    pub leaves: fs::Leaves,
     rules: Policies,
 }
 impl Discover {
@@ -28,6 +29,7 @@ impl Discover {
         Self {
             paths,
             progress: Progress::new(verbose),
+            leaves: fs::Leaves::default(),
             rules: Policies::new(),
         }
     }
@@ -46,6 +48,14 @@ impl Discover {
                     self.builds(&root, mode, false, false, emit)?;
                 }
                 if self.paths.external {
+                    if mode == Mode::Builds
+                        && self.paths.tools.dart
+                        && self.paths.tools.gradle
+                        && let Err(error) = self.pub_builds(emit)
+                    {
+                        self.progress
+                            .detail(&error.to_string(), &self.paths.home.join(".pub-cache"));
+                    }
                     for root in self.paths.packages.clone() {
                         if fs::directory(&root) {
                             self.builds(&root, mode, true, true, emit)?;
@@ -139,6 +149,11 @@ impl Discover {
                     item.locks = locks;
                     emit(item)
                 };
+                // Hosted packages may contain native build trees. Only the
+                // validated Android build units are independently disposable.
+                if name == ".pub-cache" && child.file_name().is_some_and(|n| n == "hosted") {
+                    return Ok(true);
+                }
                 if name.starts_with(".cargo/registry/") || name == ".cargo/git" {
                     let locks: Vec<_> = [".package-cache", ".package-cache-mutate"]
                         .map(|n| self.paths.home.join(".cargo").join(n))
@@ -218,6 +233,30 @@ impl Discover {
         }
         Ok(())
     }
+    fn pub_builds(&mut self, emit: &mut impl FnMut(Candidate) -> Result<bool>) -> Result<()> {
+        let hosted = self.paths.home.join(".pub-cache/hosted/pub.dev");
+        if !fs::directory(&hosted) {
+            return Ok(());
+        }
+        dirs(&hosted, |package| {
+            let cxx = package.join("android/.cxx");
+            if !fs::directory(&cxx) {
+                return Ok(true);
+            }
+            self.progress.check("scan Pub Android builds", &cxx);
+            dirs(&cxx, |variant| {
+                dirs(&variant, |hash| {
+                    dirs(&hash, |abi| {
+                        if !self.paths.explicitly_protected(&abi) && pub_cmake(&abi, &package) {
+                            return emit(Candidate::new(Kind::PubCmake, abi, package.clone()));
+                        }
+                        Ok(true)
+                    })
+                })
+            })
+        })?;
+        Ok(())
+    }
     fn builds(
         &mut self,
         root: &Path,
@@ -230,7 +269,7 @@ impl Discover {
             return Ok(());
         }
         let device = std::fs::metadata(root)?.dev();
-        fs::walk(root, device, false, &mut |path, meta| {
+        self.leaves.walk(root, device, &mut |path, meta| {
             self.progress.check("scan builds", path);
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             if name == ".git"
@@ -247,6 +286,7 @@ impl Discover {
                 crate::policy::Decision {
                     state: None,
                     selects: false,
+                    files: false,
                 }
             };
             if !external
@@ -270,10 +310,31 @@ impl Discover {
             if !meta.is_dir() {
                 return Ok(Visit::Prune);
             }
+            let descend = if mode != Mode::Incremental
+                && (decision.files || fs::exists(&path.join(fs::POLICY)))
+            {
+                Visit::Descend
+            } else {
+                Visit::Directories
+            };
             let parent = path.parent().unwrap_or(path);
             let mut kind = None;
             let mut target = None;
             let mut source = parent.to_path_buf();
+            if package
+                && name == "target"
+                && fs::regular(&parent.join("Cargo.toml"))
+                && fs::regular(&path.join(".rustc_info.json"))
+                && let Some(owner) = parent
+                    .ancestors()
+                    .take_while(|p| p.starts_with(root))
+                    .find(|p| fs::regular(&p.join("PKGBUILD")) && parent.starts_with(p.join("src")))
+            {
+                if !self_rust(path, owner, mode == Mode::Incremental, emit)? {
+                    return Ok(Visit::Stop);
+                }
+                return Ok(Visit::Prune);
+            }
             if !external {
                 if name == "target"
                     && (fs::regular(&parent.join("Cargo.toml"))
@@ -284,11 +345,11 @@ impl Discover {
                         if !emit(Candidate::new(Kind::Rust, path.into(), project))? {
                             return Ok(Visit::Stop);
                         }
-                    } else {
-                        self_rust(path, &project, matches!(mode, Mode::Incremental), emit)?;
+                    } else if !self_rust(path, &project, mode == Mode::Incremental, emit)? {
+                        return Ok(Visit::Stop);
                     }
                     return Ok(if decision.selects {
-                        Visit::Descend
+                        descend
                     } else {
                         Visit::Prune
                     });
@@ -344,6 +405,12 @@ impl Discover {
             }
             if let Some(kind) = kind {
                 if !matches!(mode, Mode::Incremental) {
+                    if mode == Mode::Builds
+                        && matches!(kind, Kind::Dart | Kind::Flutter)
+                        && !flutter_caches(parent, path, kind, &self.paths.home, emit)?
+                    {
+                        return Ok(Visit::Stop);
+                    }
                     let mut candidate = Candidate::new(
                         kind,
                         path.into(),
@@ -355,7 +422,7 @@ impl Discover {
                     }
                 }
                 return Ok(if decision.selects {
-                    Visit::Descend
+                    descend
                 } else {
                     Visit::Prune
                 });
@@ -367,11 +434,7 @@ impl Discover {
             {
                 return Ok(Visit::Prune);
             }
-            Ok(if decision.selects || fs::exists(&path.join(fs::POLICY)) {
-                Visit::Descend
-            } else {
-                Visit::Directories
-            })
+            Ok(descend)
         })?;
         Ok(())
     }
@@ -379,12 +442,114 @@ impl Discover {
 pub fn dirs(path: &Path, mut f: impl FnMut(PathBuf) -> Result<bool>) -> Result<bool> {
     fs::for_children(path, |p| if fs::directory(&p) { f(p) } else { Ok(true) })
 }
+pub fn pub_cmake(path: &Path, package: &Path) -> bool {
+    let android = package.join("android");
+    fs::regular(&package.join("pubspec.yaml"))
+        && gradle(&android)
+        && path
+            .strip_prefix(android.join(".cxx"))
+            .is_ok_and(|p| p.components().count() == 3)
+        && fs::regular(&path.join("android_gradle_build.json"))
+        && cmake(path, None).is_ok_and(|source| {
+            source.starts_with(package) && !source.starts_with(android.join(".cxx"))
+        })
+}
+pub fn flutter_cache(path: &Path, app: &Path) -> bool {
+    if !fs::regular(&app.join("pubspec.yaml")) || !fs::directory(path) {
+        return false;
+    }
+    path == app.join(".dart_tool/flutter_build")
+        || path == app.join("build/test_cache")
+        || (path.file_name().is_some_and(|n| n == "intermediates")
+            && path.parent().and_then(Path::parent) == Some(app.join("build").as_path())
+            && gradle(&app.join("android")))
+}
+fn flutter_caches(
+    app: &Path,
+    path: &Path,
+    kind: Kind,
+    home: &Path,
+    emit: &mut impl FnMut(Candidate) -> Result<bool>,
+) -> Result<bool> {
+    let mut send = |dir: PathBuf| {
+        if !flutter_cache(&dir, app) {
+            return Ok(true);
+        }
+        let mut item = Candidate::new(Kind::FlutterCache, dir, guard::project(app, home));
+        item.target = Some(app.into());
+        emit(item)
+    };
+    if kind == Kind::Dart {
+        return send(path.join("flutter_build"));
+    }
+    if !send(path.join("test_cache"))? {
+        return Ok(false);
+    }
+    dirs(path, |module| send(module.join("intermediates")))
+}
+
+pub fn split_profile(profile: &Path) -> bool {
+    if fs::exists(&profile.join("build")) {
+        return cargo_build(profile);
+    }
+    // Completed build cleanup may leave newer incremental sessions behind.
+    fs::CARGO_LOCKS
+        .iter()
+        .all(|n| fs::regular(&profile.join(n)))
+        && fs::directory(&profile.join("incremental"))
+        && profile.ancestors().skip(1).take(2).any(|p| {
+            fs::text(&p.join("CACHEDIR.TAG"), 4096).is_ok_and(|text| {
+                text.starts_with("Signature: 8a477f597d28d172789f06886806bc55")
+                    && text.contains("created by cargo")
+            })
+        })
+}
+
+// Cargo's per-crate layout puts both the fingerprint and output beneath
+// build/<crate>/<hash>. Only claim the validated build tree, never siblings.
+pub fn cargo_build(profile: &Path) -> bool {
+    let build = profile.join("build");
+    if !fs::directory(&build)
+        || !fs::CARGO_LOCKS
+            .iter()
+            .all(|n| fs::regular(&profile.join(n)))
+    {
+        return false;
+    }
+    let mut found = false;
+    fs::for_children(&build, |krate| {
+        if !fs::directory(&krate) {
+            return Ok(false);
+        }
+        let mut populated = false;
+        let valid = fs::for_children(&krate, |hash| {
+            let name = hash.file_name().unwrap_or_default().to_string_lossy();
+            populated = true;
+            Ok(name.len() == 16
+                && hex(&name)
+                && fs::directory(&hash)
+                && fs::directory(&hash.join("fingerprint"))
+                && fs::directory(&hash.join("out"))
+                && fs::for_children(&hash, |entry| {
+                    Ok(fs::directory(&entry)
+                        && matches!(
+                            entry.file_name().and_then(|n| n.to_str()),
+                            Some("fingerprint" | "out" | "run")
+                        ))
+                })?)
+        })?;
+        found = true;
+        Ok(valid && populated)
+    })
+    .unwrap_or(false)
+        && found
+}
 fn self_rust(
     target: &Path,
     project: &Path,
     incremental: bool,
     emit: &mut impl FnMut(Candidate) -> Result<bool>,
-) -> Result<()> {
+) -> Result<bool> {
     fn profile(
         path: &Path,
         target: &Path,
@@ -392,10 +557,12 @@ fn self_rust(
         incremental: bool,
         emit: &mut impl FnMut(Candidate) -> Result<bool>,
     ) -> Result<bool> {
-        if !fs::regular(&path.join(".cargo-lock"))
-            || !fs::directory(&path.join("deps"))
-            || !fs::directory(&path.join(".fingerprint"))
-        {
+        if !fs::regular(&path.join(".cargo-lock")) {
+            return Ok(true);
+        }
+        let standard =
+            fs::directory(&path.join("deps")) && fs::directory(&path.join(".fingerprint"));
+        if !standard && !split_profile(path) {
             return Ok(true);
         }
         if incremental {
@@ -411,7 +578,14 @@ fn self_rust(
             }
             Ok(true)
         } else {
-            let mut item = Candidate::new(Kind::Profile, path.into(), project.into());
+            if !standard && !fs::directory(&path.join("build")) {
+                return Ok(true);
+            }
+            let mut item = if standard {
+                Candidate::new(Kind::Profile, path.into(), project.into())
+            } else {
+                Candidate::new(Kind::CargoBuild, path.join("build"), project.into())
+            };
             item.target = Some(target.into());
             emit(item)
         }
@@ -423,8 +597,7 @@ fn self_rust(
         dirs(&child, |nested| {
             profile(&nested, target, project, incremental, emit)
         })
-    })?;
-    Ok(())
+    })
 }
 pub fn gradle(path: &Path) -> bool {
     [

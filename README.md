@@ -124,6 +124,40 @@ to 64 KiB and each path list or table to 128 entries.
   manual cleanup or resolved/no pressure, 1 for unresolved pressure or cooldown,
   and 2 for fatal/configuration errors.
 
+## What pressure cleanup can reclaim
+
+- Flutter test caches, compiler output in `.dart_tool/flutter_build` and
+  Android module intermediates can age out independently. A served `build/web`
+  tree blocks removal of its parent. A process using one Rust profile protects
+  that profile. A helper script elsewhere in the checkout can run while an
+  idle profile is cleaned. Build tools, open files and Cargo's build, artifact
+  and profile locks still protect active work.
+- Rust discovery also recognizes Cargo's per-crate `build/<crate>/<hash>`
+  layout. It checks the fingerprint and output directories and preserves
+  sibling binaries. Package helper discovery includes validated Cargo targets
+  under a package's `src` directory beside a `PKGBUILD`.
+- Hosted Pub package sources are retained. With Dart and Gradle scans enabled,
+  the default Pub runtime guard permits only validated Android CMake builds
+  beneath `hosted/pub.dev/<package>/android/.cxx`. Each build must have Gradle
+  metadata and a CMake source directory in the package. Explicit protections
+  and `--build-root` disable this additional discovery for the affected paths.
+
+At the minimum age, the summary groups retained candidates by reason and
+estimates their allocated file bytes. It excludes hard links, selected
+subtrees and paths outside discovery. These figures describe the candidates
+examined and can undercount inaccessible directories. Use `-v` for individual
+decisions. Sizing is bounded to 8,192 directories and 1 MiB of path data.
+The summary identifies units that could not be measured.
+
+Discovery checks which branches and filenames a positive policy could select.
+When only subdirectories matter it skips ordinary files. After an exhausted
+pressure run with `--retry-after`, the optional retry record holds up to 2,600
+fingerprints of large directories with no subdirectories. On a retry within
+24 hours, matching device, inode, size and timestamps can save a directory
+listing. The cleaner checks the current policy and build markers first.
+This optimization cannot select anything for deletion. A missing retry
+record simply causes a full scan.
+
 ## Full disks and bounded memory
 
 The runtime needs no temporary Git repository, disk-backed index, sort spill,

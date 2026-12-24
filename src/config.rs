@@ -56,6 +56,7 @@ pub struct Paths {
     pub tools: Tools,
     pub external: bool,
     protected: Vec<PathBuf>,
+    pub_runtime: Option<PathBuf>,
 }
 
 fn read_config(path: &Path, required: bool) -> Result<Option<String>> {
@@ -216,12 +217,19 @@ impl Paths {
             "at most 128 entries per path list"
         );
         let mut protected = vec![fs::absolute(file)?];
+        let mut pub_runtime = None;
         for (key, rule) in settings.protect {
+            let managed_pub = key == "pub_global"
+                && matches!(&rule, Protection::Conditional { path, if_dir: Some(child), env: None } if path == "~/.pub-cache" && child == "global_packages");
             if let Some(path) = rule
                 .resolve(&expand)
                 .with_context(|| format!("protect.{key}"))?
             {
-                protected.push(path);
+                if managed_pub && fs::directory(&path) {
+                    pub_runtime = Some(path);
+                } else {
+                    protected.push(path);
+                }
             }
         }
         for path in &args.protect {
@@ -261,6 +269,7 @@ impl Paths {
                 roots,
                 packages,
                 protected,
+                pub_runtime,
                 external,
                 tools: settings.tools,
             },
@@ -268,9 +277,18 @@ impl Paths {
         ))
     }
     pub fn inside_protected(&self, path: &Path) -> bool {
-        self.protected.iter().any(|p| path.starts_with(p))
+        self.protected
+            .iter()
+            .chain(&self.pub_runtime)
+            .any(|p| path.starts_with(p))
     }
     pub fn protected(&self, path: &Path) -> bool {
+        self.pub_runtime
+            .as_ref()
+            .is_some_and(|p| path.starts_with(p) || p.starts_with(path))
+            || self.explicitly_protected(path)
+    }
+    pub fn explicitly_protected(&self, path: &Path) -> bool {
         self.protected
             .iter()
             .any(|p| path.starts_with(p) || p.starts_with(path))

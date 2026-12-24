@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::HashSet,
     ffi::{CStr, CString, OsString},
     fs::{File, Metadata},
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read},
     os::{
         fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd},
@@ -130,6 +132,7 @@ pub fn open_at(parent: RawFd, name: &std::ffi::OsStr, flags: i32) -> Result<File
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 pub struct Dir {
+    skipped: usize,
     ptr: NonNull<libc::DIR>,
 }
 impl Dir {
@@ -143,7 +146,7 @@ impl Dir {
         let fd = file.into_raw_fd();
         let ptr = NonNull::new(unsafe { libc::fdopendir(fd) });
         match ptr {
-            Some(ptr) => Ok(Self { ptr }),
+            Some(ptr) => Ok(Self { ptr, skipped: 0 }),
             None => {
                 let error = io::Error::last_os_error();
                 unsafe {
@@ -178,6 +181,7 @@ impl Dir {
             // type information; cleanup preflight always inspects everything.
             let kind = unsafe { (*entry).d_type };
             if directories_only && kind != libc::DT_DIR && kind != libc::DT_UNKNOWN {
+                self.skipped += 1;
                 continue;
             }
             // readdir's storage remains valid until the next call on this DIR.
@@ -248,6 +252,44 @@ pub fn walk(
     strict: bool,
     visit: &mut impl FnMut(&Path, &Metadata) -> Result<Visit>,
 ) -> Result<bool> {
+    walk_inner(path, device, strict, None, visit)
+}
+
+// Only remember large directories without child directories. Recheck the
+// directory itself and its policy even on hits. No cached fact selects data.
+#[derive(Default)]
+pub struct Leaves {
+    previous: HashSet<u64>,
+    pub current: HashSet<u64>,
+    pub hits: u64,
+}
+impl Leaves {
+    const MAX: usize = 2600;
+    pub fn restore(&mut self, keys: &[serde_json::Value]) {
+        self.previous
+            .extend(keys.iter().take(Self::MAX).filter_map(|v| v.as_u64()));
+    }
+    fn remember(&mut self, key: u64) {
+        if self.current.len() < Self::MAX {
+            self.current.insert(key);
+        }
+    }
+    pub fn walk(
+        &mut self,
+        path: &Path,
+        device: u64,
+        visit: &mut impl FnMut(&Path, &Metadata) -> Result<Visit>,
+    ) -> Result<bool> {
+        walk_inner(path, device, false, Some(self), visit)
+    }
+}
+fn walk_inner(
+    path: &Path,
+    device: u64,
+    strict: bool,
+    mut leaves: Option<&mut Leaves>,
+    visit: &mut impl FnMut(&Path, &Metadata) -> Result<Visit>,
+) -> Result<bool> {
     check_path(path)?;
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.dev() != device || metadata.uid() != uid() {
@@ -263,6 +305,27 @@ pub fn walk(
         Visit::Directories => true,
     };
     if metadata.is_dir() {
+        let mut leaf = None;
+        if directories_only && let Some(cache) = &mut leaves {
+            let mut hasher = DefaultHasher::new();
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.size(),
+            )
+                .hash(&mut hasher);
+            let key = hasher.finish();
+            if cache.previous.contains(&key) || cache.current.contains(&key) {
+                cache.hits += 1;
+                cache.remember(key);
+                return Ok(true);
+            }
+            leaf = Some(key);
+        }
         let mut dir = Dir::open(path)?;
         let mut check_access = strict;
         while let Some(name) = dir.next_entry(directories_only)? {
@@ -273,11 +336,23 @@ pub fn walk(
             if strict && (name == ".git" || name == POLICY) {
                 bail!("protected descendant: {}", path.join(name).display());
             }
-            match walk(&path.join(name), device, strict, visit) {
+            leaf = None;
+            match walk_inner(
+                &path.join(name),
+                device,
+                strict,
+                leaves.as_deref_mut(),
+                visit,
+            ) {
                 Ok(false) => return Ok(false),
                 Err(error) if strict => return Err(error),
                 _ => {}
             }
+        }
+        if dir.skipped >= 64
+            && let (Some(key), Some(cache)) = (leaf, leaves)
+        {
+            cache.remember(key);
         }
     }
     Ok(true)
@@ -304,9 +379,12 @@ pub fn lock(file: &File) -> Result<()> {
     }
     Ok(())
 }
+pub const CARGO_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 pub fn lock_name(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().as_bytes();
-    name == b".cargo-lock" || name.ends_with(b".lock") || name.ends_with(b".lck")
+    CARGO_LOCKS.iter().any(|n| n.as_bytes() == name)
+        || name.ends_with(b".lock")
+        || name.ends_with(b".lck")
 }
 
 // Deletion stays anchored to directory descriptors. Replacing a directory with

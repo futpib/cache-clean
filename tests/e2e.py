@@ -559,6 +559,174 @@ yay = false
         self.assertTrue(build.exists())
         self.assertTrue(node.exists())
 
+    def pressure_external(self, *args):
+        cmd = [BINARY, "--no-docker", "--pressure", "--filesystem", str(self.home),
+               "--low-watermark", "99%", "--high-watermark", "99.9%", *args]
+        result = subprocess.run(cmd, env=self.env, cwd="/", capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        return result.stdout
+
+    def sleeping_tool(self, name, cwd, *args):
+        program = self.home / "tools" / name
+        program.parent.mkdir(exist_ok=True)
+        shutil.copyfile(sys.executable, program)
+        program.chmod(0o755)
+        child = subprocess.Popen([str(program), "-c", "import time;print(1,flush=True);time.sleep(60)", *args],
+                                 cwd=cwd, stdout=subprocess.PIPE)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.terminate)
+        self.assertEqual(child.stdout.readline(), b"1\n")
+        return child
+
+    def test_flutter_subtrees_and_live_web(self):
+        self.file("code/app/pubspec.yaml")
+        self.file("code/app/android/settings.gradle.kts")
+        web = self.file("code/app/build/web/index.html")
+        keep = self.file("code/app/build/app/outputs/release/app.apk")
+        generated = [self.file("code/app/" + name) for name in
+                     (".dart_tool/flutter_build/abc/app.dill", "build/test_cache/a.dill",
+                      "build/app/intermediates/debug/o", "build/plugin/intermediates/release/b")]
+        self.file("code/app/.cache-clean", "!/build/saved/intermediates/\n")
+        protected = self.file("code/app/build/saved/intermediates/keep")
+        self.age()
+        self.sleeping_tool("server", "/", str(web.parent))
+        builder = self.sleeping_tool("flutter", self.code / "app")
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertTrue(all(p.exists() for p in generated))
+        builder.terminate()
+        builder.wait()
+        output = self.run_clean("--apply", pressure=True, expected=1)
+        self.assertIn("removed flutter-cache", output)
+        self.assertTrue(all(not p.exists() for p in generated))
+        self.assertTrue(all(p.exists() for p in (web, keep, protected)))
+
+    def test_rust_script_and_real_build_activity(self):
+        target, _ = self.rust()
+        data = target / "debug/deps/artifact"
+        helper = self.file("code/rust/scripts/service.py")
+        locks = [self.file("code/rust/target/debug/" + n, "") for n in (".cargo-artifact-lock", ".cargo-build-lock")]
+        self.age()
+        self.sleeping_tool("python3", "/", str(helper))
+        builder = self.sleeping_tool("cargo", self.code / "rust")
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertTrue(data.exists())
+        builder.terminate()
+        builder.wait()
+        for lock in locks:
+            with lock.open("r+") as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.run_clean("--apply", pressure=True, expected=1)
+                self.assertTrue(data.exists())
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertFalse(data.exists())
+        self.assertTrue(all(lock.exists() for lock in locks))
+
+    def test_package_cargo_requires_owner_and_src(self):
+        targets = []
+        for root in ("sample/src/demo", "sample/pkg/demo", "backup/src/demo", "sample/work"):
+            project = ".cache/paru/" + root
+            self.file(project + "/Cargo.toml")
+            self.file(project + "/target/.rustc_info.json", '{"rustc_fingerprint":1,"outputs":{}}')
+            self.file(project + "/target/debug/.cargo-lock", "")
+            self.file(project + "/target/debug/.fingerprint/crate")
+            targets.append(self.file(project + "/target/debug/deps/lib.rlib"))
+        recipe = self.file(".cache/paru/sample/PKGBUILD")
+        self.age()
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertTrue(all(t.exists() for t in targets))
+        self.pressure_external("--apply")
+        self.assertFalse(targets[0].exists())
+        self.assertTrue(all(t.exists() for t in targets[1:]))
+        self.assertTrue(recipe.exists())
+
+    def test_cargo_per_crate_layout(self):
+        base = "code/new/target/debug/"
+        self.file("code/new/Cargo.toml")
+        self.file("code/new/target/.rustc_info.json", '{"rustc_fingerprint":5,"outputs":{}}')
+        for name in (".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"):
+            self.file(base + name, "")
+        output = base + "build/example/0123456789abcdef/"
+        rlib = self.file(output + "out/libexample.rlib")
+        self.file(output + "fingerprint/lib-example")
+        exe = self.file(base + "important")
+        unknown = self.file(base + "build/personal-notes")
+        session = base + "incremental/example-abc-main/s-abc-def"
+        self.file(session + ".lock", "")
+        graph = self.file(session + "-final/dep-graph.bin")
+        self.age()
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertTrue(rlib.exists() and unknown.exists() and graph.exists())
+        unknown.unlink()
+        self.age()
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertFalse(rlib.exists() or graph.exists())
+        self.assertTrue(exe.exists())
+
+    def test_pub_android_native_build_without_package_eviction(self):
+        package = ".pub-cache/hosted/pub.dev/plugin-1.0"
+        source = self.file(package + "/pubspec.yaml")
+        self.file(package + "/android/build.gradle")
+        app = self.file(".pub-cache/global_packages/fvm/runtime")
+        base = package + "/android/.cxx/Debug/abc"
+        build = self.cmake(base)
+        package_root = self.home / package
+        (build.parent / "source").rename(package_root / "src")
+        cache = build / "CMakeCache.txt"
+        cache.write_text(cache.read_text().replace(str(build.parent / "source"), str(package_root / "src")))
+        self.file(base + "/build/android_gradle_build.json", "{}")
+        unrelated = self.file(package + "/android/.cxx/Debug/custom/arm64/valuable")
+        self.age()
+        self.pressure_external("--apply", "--protect", str(self.home / ".pub-cache"))
+        self.assertTrue(build.exists())
+        self.pressure_external("--apply")
+        self.assertFalse(build.exists())
+        self.assertTrue(all(p.exists() for p in (source, app, unrelated)))
+
+    def test_skip_summary_counts_final_candidates_once(self):
+        self.file("code/app/package.json")
+        artifact = self.file("code/app/node_modules/plain.js", size=8192)
+        self.file("code/.cache-clean", "/busy/\n")
+        busy = self.file("code/busy/data", size=4096)
+        self.age()
+        self.sleeping_tool("server", busy.parent)
+        output = self.run_clean("--batch-size", "1", pressure=True, expected=1)
+        for label, path in (("busy", busy), ("unsupported layout", artifact)):
+            lines = [line for line in output.splitlines() if "skipped " + label + ":" in line]
+            self.assertEqual(len(lines), 1, output)
+            self.assertIn("1 unit(s)", lines[0])
+            self.assertIn(f"({path.stat().st_blocks * 512} bytes)", lines[0])
+
+    def test_retry_skips_only_unchanged_leaf_listings(self):
+        self.file("code/.cache-clean", "/bench/*-candidate-v[23]/tests/probe\n")
+        for i in range(100):
+            self.file(f"code/bench/data/frame-{i}.png")
+        probe = self.file("code/bench/x-candidate-v2/tests/probe")
+        self.age()
+        args = ("-v", "--apply", "--retry-after", "1")
+        output = self.run_clean(*args, pressure=True, expected=1)
+        self.assertFalse(probe.exists())
+        self.assertNotIn("frame-0.png", output)
+        state = self.home / "state/cache-clean/pressure.json"
+        def retry(cached=True):
+            data = json.loads(state.read_text())
+            self.assertEqual(bool(data["leaves"]), cached)
+            data["started"] -= 5
+            state.write_text(json.dumps(data))
+            return self.run_clean(*args, pressure=True, expected=1)
+        self.assertIn("skipped listings of 1 unchanged leaf", retry().split("discovered")[0])
+        self.file("code/bench/data/package.json")
+        self.file("code/bench/data/package-lock.json")
+        new = self.file("code/bench/data/node_modules/new")
+        self.age(new.parent)
+        retry()
+        self.assertFalse(new.exists())
+        retry(cached=False)
+        self.file("code/.cache-clean", "/bench/data/frame-0.png\n")
+        retry()
+        self.assertFalse((self.code / "bench/data/frame-0.png").exists())
+        self.assertTrue((self.code / "bench/data/frame-1.png").exists())
+
     def test_retry_cooldown(self):
         self.run_clean("--apply", "--retry-after", "300", pressure=True, expected=1)
         output = self.run_clean("--apply", "--retry-after", "300", pressure=True, expected=1)

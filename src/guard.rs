@@ -92,6 +92,7 @@ pub struct Processes {
     active: Bloom,
     compilers: Bloom,
     builders: Bloom,
+    build_tools: Bloom,
     child_cwds: Bloom,
     cargo: bool,
     node: bool,
@@ -108,6 +109,7 @@ impl Processes {
             active: Bloom::new(1024 * 1024),
             compilers: Bloom::new(256 * 1024),
             builders: Bloom::new(1024 * 1024),
+            build_tools: Bloom::new(256 * 1024),
             child_cwds: Bloom::new(256 * 1024),
             cargo: false,
             node: false,
@@ -151,7 +153,7 @@ impl Processes {
         self.bun |= command == "bun";
         self.dart |= matches!(command.as_str(), "dart" | "flutter");
         self.gradle |= command == "gradle";
-        let builder = compiler
+        let tool = compiler
             || matches!(
                 command.as_str(),
                 "java"
@@ -161,7 +163,22 @@ impl Processes {
                     | "ninja"
                     | "make"
                     | "gmake"
-                    | "npm"
+                    | "gradlew"
+                    | "makepkg"
+                    | "rustup"
+                    | "sccache"
+                    | "cc1plus"
+                    | "clang"
+                    | "clang++"
+                    | "ld.lld"
+                    | "ld"
+                    | "xbuild"
+            )
+            || command.starts_with("dart");
+        let builder =
+            tool || matches!(
+                command.as_str(),
+                "npm"
                     | "pnpm"
                     | "bun"
                     | "node"
@@ -172,19 +189,17 @@ impl Processes {
                     | "dash"
                     | "perl"
                     | "ruby"
-            )
-            || command.starts_with("python")
-            || command.starts_with("dart");
+            ) || command.starts_with("python");
         let cwd = match std::fs::read_link(process.join("cwd")) {
             Ok(cwd) => cwd,
             Err(_) => return Ok(()),
         };
-        self.add(&cwd, compiler, builder);
+        self.add(&cwd, compiler, builder, tool);
         if let Some(parent) = cwd.parent() {
             self.child_cwds.ancestors(parent);
         }
         if let Ok(exe) = std::fs::read_link(process.join("exe")) {
-            self.add(&exe, compiler, builder);
+            self.add(&exe, compiler, builder, tool);
         }
         if !own {
             let arguments = proc_bytes(&process.join("cmdline"))?;
@@ -208,14 +223,15 @@ impl Processes {
                         Path::new(std::ffi::OsStr::from_bytes(value)),
                         compiler,
                         builder,
+                        tool,
                     );
                 }
                 for part in value.split(|b| *b == b':').filter(|p| !p.is_empty()) {
                     let path = Path::new(std::ffi::OsStr::from_bytes(part));
                     if path.is_absolute() {
-                        self.add(path, compiler, builder);
+                        self.add(path, compiler, builder, tool);
                     } else if let Ok(path) = cwd.join(path).canonicalize() {
-                        self.add(&path, compiler, builder);
+                        self.add(&path, compiler, builder, tool);
                     }
                 }
             }
@@ -232,14 +248,17 @@ impl Processes {
                     if let Ok(path) = std::fs::read_link(file.path())
                         && path.is_absolute()
                     {
-                        self.add(&path, compiler, builder);
+                        self.add(&path, compiler, builder, tool);
                     }
                 }
             }
         }
         Ok(())
     }
-    fn add(&mut self, path: &Path, compiler: bool, builder: bool) {
+    fn add(&mut self, path: &Path, compiler: bool, builder: bool, tool: bool) {
+        if tool {
+            self.build_tools.ancestors(path);
+        }
         self.active.ancestors(path);
         if compiler {
             self.compilers.ancestors(path);
@@ -290,7 +309,24 @@ impl Processes {
         }
         match item.kind {
             Kind::Incremental => self.compilers.contains(&item.project),
-            Kind::Profile => self.builders.contains(&item.project),
+            Kind::Profile | Kind::CargoBuild => self.build_tools.contains(&item.project),
+            Kind::FlutterCache => {
+                self.build_tools.contains(&item.project) || self.gradle || !self.versions.is_empty()
+            }
+            Kind::PubCmake => {
+                self.dart
+                    || self.gradle
+                    || !self.versions.is_empty()
+                    || self.active.contains(&item.project)
+            }
+            Kind::Declared
+                if item
+                    .path
+                    .extension()
+                    .is_some_and(|ext| ext == "o" || ext == "gch") =>
+            {
+                self.build_tools.contains(&item.project)
+            }
             Kind::Flutter | Kind::Dart if pressure => {
                 self.active.contains(item.path.parent().unwrap())
                     || self.builders.contains(&item.project)
