@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
     fs::{File, OpenOptions},
     io::Write,
     os::{
@@ -65,6 +65,7 @@ struct Cleaner {
     inventories: [Option<Vec<Candidate>>; 2],
     inventoried: [bool; 2],
     skipped: Skipped,
+    by_rule: BTreeMap<String, (u64, u64)>,
     leaves: fs::Leaves,
     progress: Progress,
     now: i64,
@@ -108,6 +109,7 @@ impl Cleaner {
             inventories: [None, None],
             inventoried: [false; 2],
             skipped: Skipped::default(),
+            by_rule: BTreeMap::new(),
             leaves: fs::Leaves::default(),
             progress: Progress::new(verbose),
             now: now(),
@@ -130,15 +132,15 @@ impl Cleaner {
             return Ok(true);
         }
         if let Some(processes) = self.processes.as_mut() {
-            processes.refresh(force)?;
+            processes.refresh(force, &self.paths.rules.processes)?;
         } else {
-            self.processes = Some(Processes::new()?);
+            self.processes = Some(Processes::new(&self.paths.rules.processes)?);
         }
         Ok(self
             .processes
             .as_ref()
             .unwrap()
-            .busy(item, self.args.pressure))
+            .busy(item, self.args.pressure, &self.paths.rules))
     }
     fn protected(&self, item: &Candidate) -> bool {
         if item.kind == Kind::PubCmake {
@@ -185,6 +187,12 @@ impl Cleaner {
         let mut inodes = None;
         fs::walk(&item.path, device, true, &mut |path, metadata| {
             self.progress.check("inspect contents", path);
+            if let Some(rule) = &item.rule {
+                ensure!(
+                    rule.allows(&item.path, path, metadata),
+                    "unrecognized rule contents"
+                );
+            }
             if self.was_removed(path) {
                 return Ok(Visit::Prune);
             }
@@ -242,21 +250,36 @@ impl Cleaner {
         {
             let target = item.target.as_deref().context("missing package target")?;
             ensure!(
-                fs::regular(&item.project.join("PKGBUILD"))
-                    && target.starts_with(item.project.join("src"))
-                    && target
-                        .parent()
-                        .is_some_and(|p| fs::regular(&p.join("Cargo.toml"))),
+                fs::regular(
+                    &item
+                        .project
+                        .join(&self.paths.rules.discovery.package_marker)
+                ) && target.starts_with(
+                    item.project
+                        .join(&self.paths.rules.discovery.package_sources)
+                ) && target
+                    .parent()
+                    .is_some_and(|p| fs::regular(&p.join("Cargo.toml"))),
                 "unrecognized package layout"
+            );
+        }
+        if let Some(rule) = &item.rule {
+            ensure!(
+                rule.verify(item, self.args.pressure)?,
+                "unrecognized rule layout"
             );
         }
         Ok(match item.kind {
             Kind::Cache | Kind::Tool | Kind::Declared => true,
+            Kind::Generated
+            | Kind::FlutterCache
+            | Kind::Node
+            | Kind::Flutter
+            | Kind::Dart
+            | Kind::Gradle
+            | Kind::Venv
+            | Kind::Meson => item.rule.is_some(),
             Kind::PubCmake => discover::pub_cmake(path, &item.project),
-            Kind::FlutterCache => discover::flutter_cache(
-                path,
-                item.target.as_deref().context("missing Flutter root")?,
-            ),
             Kind::CargoBuild => {
                 let target = item.target.as_deref().context("missing target")?;
                 rust_info(target)?;
@@ -265,7 +288,8 @@ impl Cleaner {
             Kind::Cmake => discover::cmake(path, None)?.starts_with(&item.project),
             Kind::PackageCmake => {
                 let package = item.target.as_deref().context("missing package")?;
-                (fs::regular(&package.join("PKGBUILD")) || fs::exists(&package.join(".git")))
+                (fs::regular(&package.join(&self.paths.rules.discovery.package_marker))
+                    || fs::exists(&package.join(".git")))
                     && discover::cmake(path, Some(package)).is_ok()
             }
             Kind::Incremental => {
@@ -288,33 +312,6 @@ impl Cleaner {
                     validate_sessions(&sessions, target)?;
                 }
                 true
-            }
-            Kind::Node => {
-                fs::regular(&parent.join("package.json"))
-                    && (!self.args.pressure
-                        || [
-                            "package-lock.json",
-                            "pnpm-lock.yaml",
-                            "bun.lock",
-                            "bun.lockb",
-                        ]
-                        .iter()
-                        .any(|n| fs::regular(&parent.join(n))))
-            }
-            Kind::Flutter | Kind::Dart => {
-                ensure!(
-                    !(self.args.pressure
-                        && item.kind == Kind::Flutter
-                        && fs::exists(&path.join("web"))),
-                    "deployed web build"
-                );
-                fs::regular(&parent.join("pubspec.yaml"))
-            }
-            Kind::Gradle => discover::gradle(parent),
-            Kind::Venv => !self.args.pressure && fs::regular(&path.join("pyvenv.cfg")),
-            Kind::Meson => {
-                fs::regular(&path.join("meson-private/coredata.dat"))
-                    && (!self.args.pressure || fs::regular(&path.join("build.ninja")))
             }
         })
     }
@@ -384,13 +381,6 @@ impl Cleaner {
                 );
             }
             ensure!(ignore_age || usage.used <= cutoff(self.now, age), "fresh");
-            if item
-                .locks
-                .iter()
-                .any(|l| l.file_name().is_some_and(|n| n == "modules-2.lock"))
-            {
-                ensure!(discover::maven(&item.path)?, "unrecognized Maven artifacts");
-            }
             if self.args.apply {
                 let parent = self.remember_parent(scope, item.kind);
                 fs::remove(
@@ -412,6 +402,15 @@ impl Cleaner {
             self.removed.insert(&item.path);
             self.removed_count += 1;
             self.count += 1;
+            if self.args.audit {
+                let name = item
+                    .rule
+                    .as_ref()
+                    .map_or(item.kind.label(), |r| r.id.as_str());
+                let total = self.by_rule.entry(name.to_string()).or_default();
+                total.0 += 1;
+                total.1 = total.1.saturating_add(usage.bytes);
+            }
             if matches!(item.kind, Kind::Cache | Kind::Tool) {
                 self.cache_count += 1;
                 self.cache_bytes = self.cache_bytes.saturating_add(usage.bytes);
@@ -420,10 +419,21 @@ impl Cleaner {
                 self.build_bytes = self.build_bytes.saturating_add(usage.bytes);
             }
             if self.args.verbose
-                || !matches!(item.kind, Kind::Cache | Kind::Declared)
-                || item.kind == Kind::Declared && usage.bytes >= 16 * 1024 * 1024
-                || self.count <= 10
-                || self.count.is_multiple_of(1000)
+                && let Some(rule) = &item.rule
+            {
+                log(format_args!(
+                    "rule {} matched {}",
+                    rule.id,
+                    item.path.display()
+                ));
+            }
+            if self.args.verbose
+                || (!self.args.audit
+                    && (!matches!(item.kind, Kind::Cache | Kind::Declared | Kind::Generated)
+                        || matches!(item.kind, Kind::Declared | Kind::Generated)
+                            && usage.bytes >= 16 * 1024 * 1024
+                        || self.count <= 10
+                        || self.count.is_multiple_of(1000)))
             {
                 log(format_args!(
                     "{} {} {} ({})",
@@ -567,7 +577,7 @@ impl Cleaner {
     fn stage(&mut self, modes: &[Mode], age: u64) -> Result<()> {
         let mut cursor: Option<(i64, PathBuf)> = None;
         loop {
-            if self.free()? >= self.high {
+            if !self.args.audit && self.free()? >= self.high {
                 break;
             }
             let mut batch = BinaryHeap::<Candidate>::with_capacity(self.args.batch_size as usize);
@@ -600,7 +610,7 @@ impl Cleaner {
                 sorted.len()
             ));
             for item in sorted {
-                if self.free()? >= self.high {
+                if !self.args.audit && self.free()? >= self.high {
                     break;
                 }
                 let usage = item.usage;
@@ -753,7 +763,7 @@ impl Cleaner {
             human(self.low),
             human(self.high)
         ));
-        if initial >= self.low {
+        if !self.args.audit && initial >= self.low {
             self.clear_retry();
             log("healthy; no discovery or cleanup needed");
             return Ok(0);
@@ -778,7 +788,7 @@ impl Cleaner {
         ));
         self.stage(&[Mode::Incremental], ages[0])?;
         for (index, age) in ages[1..].iter().enumerate() {
-            if self.free()? >= self.high {
+            if !self.args.audit && self.free()? >= self.high {
                 break;
             }
             log(format_args!(
@@ -790,7 +800,7 @@ impl Cleaner {
             self.docker(*age)?;
         }
         for (index, age) in ages.iter().enumerate() {
-            if self.free()? >= self.high {
+            if !self.args.audit && self.free()? >= self.high {
                 break;
             }
             log(format_args!(
@@ -818,6 +828,21 @@ impl Cleaner {
             human(final_space),
             self.count
         ));
+        if self.args.audit {
+            let mut totals: Vec<_> = self.by_rule.iter().collect();
+            totals.sort_by_key(|(_, (_, bytes))| std::cmp::Reverse(*bytes));
+            for (name, (count, bytes)) in totals {
+                log(format_args!(
+                    "eligible {name}: {count} unit(s), {} ({bytes} bytes)",
+                    human(*bytes)
+                ));
+            }
+            log(format_args!(
+                "audit complete: {} eligible on this filesystem; no changes made",
+                human(final_space.saturating_sub(initial))
+            ));
+            return Ok(0);
+        }
         if final_space < self.high {
             self.write_retry(true);
             log("target unmet; protected data retained");

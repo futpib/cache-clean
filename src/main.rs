@@ -9,6 +9,7 @@ mod index;
 mod model;
 mod policy;
 mod report;
+mod rules;
 
 use clap::Parser;
 

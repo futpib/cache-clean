@@ -1,6 +1,7 @@
 use crate::{
     external, fs, index,
     model::{Candidate, Kind},
+    rules::{ProcessNames, Rules, Tool, named},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -100,11 +101,12 @@ pub struct Processes {
     dart: bool,
     gradle: bool,
     versions: Vec<String>,
+    commands: std::collections::BTreeSet<String>,
     overflow: bool,
     refreshed: Instant,
 }
 impl Processes {
-    pub fn new() -> Result<Self> {
+    pub fn new(names: &ProcessNames) -> Result<Self> {
         let mut snapshot = Self {
             active: Bloom::new(1024 * 1024),
             compilers: Bloom::new(256 * 1024),
@@ -117,6 +119,7 @@ impl Processes {
             dart: false,
             gradle: false,
             versions: Vec::new(),
+            commands: Default::default(),
             overflow: false,
             refreshed: Instant::now(),
         };
@@ -133,6 +136,7 @@ impl Processes {
             if snapshot
                 .process(
                     &process,
+                    names,
                     name.as_bytes() == std::process::id().to_string().as_bytes(),
                 )
                 .is_err()
@@ -143,53 +147,23 @@ impl Processes {
         }
         Ok(snapshot)
     }
-    fn process(&mut self, process: &Path, own: bool) -> Result<()> {
+    fn process(&mut self, process: &Path, names: &ProcessNames, own: bool) -> Result<()> {
         let command = String::from_utf8_lossy(&proc_bytes(&process.join("comm"))?)
             .trim()
             .to_string();
-        let compiler = matches!(command.as_str(), "cargo" | "rustc" | "clippy-driver");
+        if self.commands.len() >= 1024 {
+            self.overflow = true;
+        } else {
+            self.commands.insert(command.clone());
+        }
+        let compiler = named(&names.compilers, &command);
         self.cargo |= compiler;
-        self.node |= matches!(command.as_str(), "npm" | "pnpm" | "node");
-        self.bun |= command == "bun";
-        self.dart |= matches!(command.as_str(), "dart" | "flutter");
-        self.gradle |= command == "gradle";
-        let tool = compiler
-            || matches!(
-                command.as_str(),
-                "java"
-                    | "gradle"
-                    | "flutter"
-                    | "cmake"
-                    | "ninja"
-                    | "make"
-                    | "gmake"
-                    | "gradlew"
-                    | "makepkg"
-                    | "rustup"
-                    | "sccache"
-                    | "cc1plus"
-                    | "clang"
-                    | "clang++"
-                    | "ld.lld"
-                    | "ld"
-                    | "xbuild"
-            )
-            || command.starts_with("dart");
-        let builder =
-            tool || matches!(
-                command.as_str(),
-                "npm"
-                    | "pnpm"
-                    | "bun"
-                    | "node"
-                    | "sh"
-                    | "bash"
-                    | "zsh"
-                    | "fish"
-                    | "dash"
-                    | "perl"
-                    | "ruby"
-            ) || command.starts_with("python");
+        self.node |= named(&names.node, &command);
+        self.bun |= named(&names.bun, &command);
+        self.dart |= named(&names.dart, &command);
+        self.gradle |= named(&names.gradle, &command);
+        let tool = compiler || named(&names.build_tools, &command);
+        let builder = tool || named(&names.builders, &command);
         let cwd = match std::fs::read_link(process.join("cwd")) {
             Ok(cwd) => cwd,
             Err(_) => return Ok(()),
@@ -267,27 +241,35 @@ impl Processes {
             self.builders.ancestors(path);
         }
     }
-    pub fn refresh(&mut self, force: bool) -> Result<()> {
+    pub fn refresh(&mut self, force: bool, names: &ProcessNames) -> Result<()> {
         if force || self.refreshed.elapsed() >= Duration::from_secs(1) {
-            *self = Self::new()?;
+            *self = Self::new(names)?;
         }
         Ok(())
     }
-    pub fn busy(&self, item: &Candidate, pressure: bool) -> bool {
+    pub fn busy(&self, item: &Candidate, pressure: bool, rules: &Rules) -> bool {
         if self.overflow || self.active.contains(&item.path) {
             return true;
         }
-        if item.kind == Kind::Tool {
-            for c in item.project.components() {
-                let name = c.as_os_str();
-                if name == ".cargo" && self.cargo
-                    || name == ".npm" && self.node
-                    || name == ".bun" && self.bun
-                    || name == ".pub-cache" && self.dart
+        if let Some(rule) = &item.rule {
+            if rule.spec.block_processes.iter().any(|pattern| {
+                if let Some(prefix) = pattern.strip_suffix('*') {
+                    self.commands.iter().any(|s| s.starts_with(prefix))
+                } else {
+                    self.commands.contains(pattern)
+                }
+            }) {
+                return true;
+            }
+            for tool in &rule.spec.tools {
+                if (*tool == Tool::Cargo && self.cargo)
+                    || (*tool == Tool::Npm && self.node)
+                    || (*tool == Tool::Bun && self.bun)
+                    || (*tool == Tool::Dart && self.dart)
                 {
                     return true;
                 }
-                if name == ".gradle" {
+                if *tool == Tool::Gradle {
                     let version = item
                         .path
                         .strip_prefix(&item.project)
@@ -320,10 +302,13 @@ impl Processes {
                     || self.active.contains(&item.project)
             }
             Kind::Declared
-                if item
-                    .path
-                    .extension()
-                    .is_some_and(|ext| ext == "o" || ext == "gch") =>
+                if item.path.extension().is_some_and(|ext| {
+                    rules
+                        .discovery
+                        .build_outputs
+                        .iter()
+                        .any(|s| ext == s.as_str())
+                }) =>
             {
                 self.build_tools.contains(&item.project)
             }
@@ -331,6 +316,13 @@ impl Processes {
                 self.active.contains(item.path.parent().unwrap())
                     || self.builders.contains(&item.project)
                     || self.child_cwds.contains(&item.project)
+            }
+            Kind::Generated => {
+                self.builders.contains(&item.project)
+                    || item
+                        .target
+                        .as_ref()
+                        .is_some_and(|base| self.builders.contains(base))
             }
             Kind::Cache | Kind::Declared | Kind::Tool => false,
             _ => self.active.contains(&item.project),

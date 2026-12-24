@@ -8,6 +8,7 @@ pub enum Kind {
     Cache,
     Tool,
     Declared,
+    Generated,
     Rust,
     Profile,
     CargoBuild,
@@ -29,6 +30,7 @@ impl Kind {
             Self::Cache => "cache",
             Self::Tool => "tool",
             Self::Declared => "declared",
+            Self::Generated => "generated",
             Self::Rust => "rust",
             Self::CargoBuild => "cargo-build",
             Self::Profile => "rust-profile",
@@ -61,6 +63,8 @@ pub struct Candidate {
     pub target: Option<PathBuf>,
     pub locks: Vec<PathBuf>,
     pub usage: Usage,
+    pub rule: Option<std::sync::Arc<crate::rules::Rule>>,
+    pub manifest: Option<crate::rules::Stamp>,
 }
 impl Candidate {
     pub fn new(kind: Kind, path: PathBuf, project: PathBuf) -> Self {
@@ -71,6 +75,8 @@ impl Candidate {
             target: None,
             locks: Vec::new(),
             usage: Usage::default(),
+            rule: None,
+            manifest: None,
         }
     }
     pub fn key(&self) -> (i64, &Path) {

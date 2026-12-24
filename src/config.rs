@@ -1,6 +1,7 @@
 use crate::{
     cli::{Args, duration},
     fs,
+    rules::{Discovery, ProcessNames, Rules},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -23,6 +24,9 @@ struct Config {
     pressure_ages: Vec<String>,
     tools: Tools,
     protect: BTreeMap<String, Protection>,
+    discovery: Discovery,
+    processes: ProcessNames,
+    rules: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -44,6 +48,8 @@ enum Protection {
         path: String,
         env: Option<String>,
         if_dir: Option<String>,
+        #[serde(default)]
+        allow_pub_cmake: bool,
     },
 }
 
@@ -53,7 +59,7 @@ pub struct Paths {
     pub cache: PathBuf,
     pub roots: Vec<PathBuf>,
     pub packages: Vec<PathBuf>,
-    pub tools: Tools,
+    pub rules: std::sync::Arc<Rules>,
     pub external: bool,
     protected: Vec<PathBuf>,
     pub_runtime: Option<PathBuf>,
@@ -119,7 +125,9 @@ impl Protection {
             Self::Switch(false) => return Ok(None),
             Self::Switch(true) => bail!("expected a path or false"),
             Self::Path(s) => expand(&s)?,
-            Self::Conditional { path, env, if_dir } => {
+            Self::Conditional {
+                path, env, if_dir, ..
+            } => {
                 let mut path = expand(&path)?;
                 if let Some(name) = env {
                     ensure!(
@@ -219,13 +227,19 @@ impl Paths {
         let mut protected = vec![fs::absolute(file)?];
         let mut pub_runtime = None;
         for (key, rule) in settings.protect {
-            let managed_pub = key == "pub_global"
-                && matches!(&rule, Protection::Conditional { path, if_dir: Some(child), env: None } if path == "~/.pub-cache" && child == "global_packages");
+            let managed_pub = matches!(
+                &rule,
+                Protection::Conditional {
+                    allow_pub_cmake: true,
+                    ..
+                }
+            );
             if let Some(path) = rule
                 .resolve(&expand)
                 .with_context(|| format!("protect.{key}"))?
             {
                 if managed_pub && fs::directory(&path) {
+                    ensure!(pub_runtime.is_none(), "multiple Pub runtime protections");
                     pub_runtime = Some(path);
                 } else {
                     protected.push(path);
@@ -262,6 +276,13 @@ impl Paths {
         if !external {
             roots = build_roots(args.build_root.iter().map(|p| fs::absolute(p)))?;
         }
+        let rules = std::sync::Arc::new(Rules::load(
+            settings.discovery,
+            settings.processes,
+            settings.rules,
+            &settings.tools,
+            &expand,
+        )?);
         Ok((
             Self {
                 home,
@@ -271,7 +292,7 @@ impl Paths {
                 protected,
                 pub_runtime,
                 external,
-                tools: settings.tools,
+                rules,
             },
             ages,
         ))

@@ -18,6 +18,9 @@ pub struct Args {
     /// Perform cleanup (default: dry run)
     #[arg(long)]
     pub apply: bool,
+    /// Preview all pressure stages by rule, even on a healthy disk. Never applies changes.
+    #[arg(long, conflicts_with = "apply")]
+    pub audit: bool,
     /// Clean only below the low free-space watermark
     #[arg(long)]
     pub pressure: bool,
@@ -71,7 +74,11 @@ pub struct Args {
     pub batch_size: u32,
 }
 impl Args {
-    pub fn validate(self) -> Result<Self> {
+    pub fn validate(mut self) -> Result<Self> {
+        if self.audit {
+            self.pressure = true;
+            self.no_docker = true;
+        }
         ensure!(
             self.build_root.len() <= 128 && self.protect.len() <= 128,
             "at most 128 build roots and protected paths are supported"

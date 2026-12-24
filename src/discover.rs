@@ -4,6 +4,7 @@ use crate::{
     guard,
     model::{Candidate, Kind, Progress},
     policy::Policies,
+    rules::{self, Adapter},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -49,13 +50,32 @@ impl Discover {
                     self.builds(&root, mode, false, false, emit)?;
                 }
                 if self.paths.external {
-                    if matches!(mode, Mode::Builds | Mode::Inventory)
-                        && self.paths.tools.dart
-                        && self.paths.tools.gradle
-                        && let Err(error) = self.pub_builds(emit)
-                    {
-                        self.progress
-                            .detail(&error.to_string(), &self.paths.home.join(".pub-cache"));
+                    if matches!(mode, Mode::Builds | Mode::Inventory) {
+                        for rule in &self.paths.rules.tools {
+                            if rule.spec.adapter != Adapter::PubCmake {
+                                continue;
+                            }
+                            let root = rule.root.as_ref().unwrap();
+                            if !fs::directory(root) {
+                                continue;
+                            }
+                            let result = rule.visit(root, &mut |abi| {
+                                let package =
+                                    root.join(abi.strip_prefix(root)?.iter().next().unwrap());
+                                if !self.paths.explicitly_protected(&abi)
+                                    && pub_cmake(&abi, &package)
+                                {
+                                    let mut item = Candidate::new(Kind::PubCmake, abi, package);
+                                    item.rule = Some(rule.clone());
+                                    item.target = Some(root.clone());
+                                    return emit(item);
+                                }
+                                Ok(true)
+                            });
+                            if let Err(error) = result {
+                                self.progress.detail(&error.to_string(), root);
+                            }
+                        }
                     }
                     for root in self.paths.packages.clone() {
                         if fs::directory(&root) {
@@ -100,12 +120,16 @@ impl Discover {
                 return Ok(Visit::Prune);
             }
             if meta.is_dir() {
-                if self.paths.packages.iter().any(|p| path == p)
+                if self.paths.rules.reserved.iter().any(|p| path == p)
+                    || self.paths.packages.iter().any(|p| path == p)
                     || fs::exists(&path.join(".git"))
-                    || fs::regular(&path.join("pyvenv.cfg"))
-                    || fs::directory(&path.join("bin"))
-                    || fs::regular(&path.join("package.json"))
-                        && fs::directory(&path.join("node_modules"))
+                    || self
+                        .paths
+                        .rules
+                        .discovery
+                        .cache_barriers
+                        .iter()
+                        .any(|group| rules::marked(path, group))
                 {
                     return Ok(Visit::Prune);
                 }
@@ -121,141 +145,33 @@ impl Discover {
         Ok(())
     }
     fn tools(&mut self, emit: &mut impl FnMut(Candidate) -> Result<bool>) -> Result<()> {
-        let tools = &self.paths.tools;
-        for (enabled, name) in [
-            (tools.gradle, ".gradle/caches"),
-            (tools.gradle, ".gradle/wrapper/dists"),
-            (tools.cargo, ".cargo/registry/cache"),
-            (tools.cargo, ".cargo/registry/src"),
-            (tools.cargo, ".cargo/git"),
-            (tools.npm, ".npm/_cacache"),
-            (tools.dart, ".pub-cache"),
-            (tools.bun, ".bun/install/cache"),
-        ] {
-            if !enabled {
+        for rule in &self.paths.rules.tools {
+            if rule.spec.adapter == Adapter::PubCmake {
                 continue;
             }
-            let root = self.paths.home.join(name);
-            if !fs::directory(&root) || self.paths.inside_protected(&root) {
+            let root = rule.root.as_ref().unwrap();
+            if !fs::directory(root) || self.paths.inside_protected(root) {
                 continue;
             }
-            self.progress.check("scan tool cache", &root);
-            let result = fs::for_children(&root, |child| {
-                if std::fs::symlink_metadata(&child)?.is_symlink() {
+            self.progress.check("scan tool cache", root);
+            let result = rule.visit(root, &mut |path| {
+                let Some(locks) = rule.locks(&path) else {
                     return Ok(true);
-                }
-                let mut send = |path: PathBuf, locks: Vec<PathBuf>| {
-                    self.progress.check("inspect tool package", &path);
-                    let mut item = Candidate::new(Kind::Tool, path, root.clone());
-                    item.locks = locks;
-                    emit(item)
                 };
-                // Hosted packages may contain native build trees. Only the
-                // validated Android build units are independently disposable.
-                if name == ".pub-cache" && child.file_name().is_some_and(|n| n == "hosted") {
+                if rule.spec.adapter == Adapter::Maven && !maven(&path).unwrap_or(false) {
                     return Ok(true);
                 }
-                if name.starts_with(".cargo/registry/") || name == ".cargo/git" {
-                    let locks: Vec<_> = [".package-cache", ".package-cache-mutate"]
-                        .map(|n| self.paths.home.join(".cargo").join(n))
-                        .into();
-                    if !locks.iter().all(|l| fs::regular(l)) || !fs::directory(&child) {
-                        return Ok(true);
-                    }
-                    if name == ".cargo/git" {
-                        return send(child, locks);
-                    }
-                    return fs::for_children(&child, |package| {
-                        let valid = if name.ends_with("/cache") {
-                            package.extension().is_some_and(|e| e == "crate")
-                                && fs::regular(&package)
-                        } else {
-                            fs::directory(&package)
-                                && fs::regular(&package.join(".cargo-ok"))
-                                && fs::regular(&package.join("Cargo.toml"))
-                        };
-                        if valid {
-                            send(package, locks.clone())
-                        } else {
-                            Ok(true)
-                        }
-                    });
-                }
-                if name == ".gradle/caches" && child.file_name().is_some_and(|n| n == "modules-2") {
-                    let store = child.join("files-2.1");
-                    let lock = child.join("modules-2.lock");
-                    if !fs::directory(&store) || !fs::regular(&lock) {
-                        return Ok(true);
-                    }
-                    return dirs(&store, |group| {
-                        dirs(&group, |module| {
-                            dirs(&module, |version| {
-                                if maven(&version).unwrap_or(false) {
-                                    send(version, vec![lock.clone()])
-                                } else {
-                                    Ok(true)
-                                }
-                            })
-                        })
-                    });
-                }
-                let version = child.file_name().unwrap_or_default().to_string_lossy();
-                if name == ".gradle/caches" && fs::directory(&child) && version_name(&version) {
-                    return dirs(&child, |section| {
-                        if section.file_name().is_some_and(|n| n == "transforms") {
-                            dirs(&section, |transform| {
-                                let name =
-                                    transform.file_name().unwrap_or_default().to_string_lossy();
-                                let lock =
-                                    section.join(".internal/locks").join(format!("{name}.lock"));
-                                if (32..=64).contains(&name.len())
-                                    && hex(&name)
-                                    && fs::regular(&lock)
-                                {
-                                    send(transform, vec![lock])
-                                } else {
-                                    Ok(true)
-                                }
-                            })
-                        } else {
-                            send(section, vec![])
-                        }
-                    });
-                }
-                if fs::directory(&child) || name == ".bun/install/cache" && fs::regular(&child) {
-                    send(child, vec![])
-                } else {
-                    Ok(true)
-                }
+                self.progress.check("inspect tool package", &path);
+                let mut item = Candidate::new(Kind::Tool, path, root.clone());
+                item.rule = Some(rule.clone());
+                item.target = Some(root.clone());
+                item.locks = locks;
+                emit(item)
             });
             if let Err(error) = result {
-                self.progress.detail(&format!("{error}"), &root);
+                self.progress.detail(&format!("{error}"), root);
             }
         }
-        Ok(())
-    }
-    fn pub_builds(&mut self, emit: &mut impl FnMut(Candidate) -> Result<bool>) -> Result<()> {
-        let hosted = self.paths.home.join(".pub-cache/hosted/pub.dev");
-        if !fs::directory(&hosted) {
-            return Ok(());
-        }
-        dirs(&hosted, |package| {
-            let cxx = package.join("android/.cxx");
-            if !fs::directory(&cxx) {
-                return Ok(true);
-            }
-            self.progress.check("scan Pub Android builds", &cxx);
-            dirs(&cxx, |variant| {
-                dirs(&variant, |hash| {
-                    dirs(&hash, |abi| {
-                        if !self.paths.explicitly_protected(&abi) && pub_cmake(&abi, &package) {
-                            return emit(Candidate::new(Kind::PubCmake, abi, package.clone()));
-                        }
-                        Ok(true)
-                    })
-                })
-            })
-        })?;
         Ok(())
     }
     fn builds(
@@ -287,7 +203,14 @@ impl Discover {
                 || name == fs::POLICY
                 || self.paths.inside_protected(path)
                 || meta.is_symlink()
-                || package && name == "pkg"
+                || package
+                    && self
+                        .paths
+                        .rules
+                        .discovery
+                        .package_prune
+                        .iter()
+                        .any(|v| v == &name)
             {
                 return Ok(Visit::Prune);
             }
@@ -335,119 +258,157 @@ impl Discover {
                 Visit::Directories
             };
             let parent = path.parent().unwrap_or(path);
-            let mut kind = None;
-            let mut target = None;
-            let mut source = parent.to_path_buf();
-            if package
-                && name == "target"
-                && fs::regular(&parent.join("Cargo.toml"))
-                && fs::regular(&path.join(".rustc_info.json"))
-                && let Some(owner) = parent
-                    .ancestors()
-                    .take_while(|p| p.starts_with(root))
-                    .find(|p| fs::regular(&p.join("PKGBUILD")) && parent.starts_with(p.join("src")))
-            {
-                if !self_rust(path, owner, mode, emit)? {
-                    return Ok(Visit::Stop);
-                }
-                return Ok(Visit::Prune);
-            }
-            if !external {
-                if name == "target"
-                    && (fs::regular(&parent.join("Cargo.toml"))
-                        || fs::regular(&path.join(".rustc_info.json")))
+            let mut whole = None;
+            let mut prune = false;
+            for rule in self.paths.rules.projects(&name) {
+                let adapter = rule.spec.adapter;
+                if (rule.spec.manual_only && mode != Mode::ManualBuilds)
+                    || (external && !matches!(adapter, Adapter::Cmake | Adapter::PackageRust))
+                    || (adapter == Adapter::PackageRust && !package)
+                    || !rule.matches(path)
                 {
-                    let project = guard::project(parent, &self.paths.home);
-                    if matches!(mode, Mode::ManualBuilds) {
-                        if !emit(Candidate::new(Kind::Rust, path.into(), project))? {
+                    continue;
+                }
+                match adapter {
+                    Adapter::PackageRust => {
+                        let Some(owner) = parent
+                            .ancestors()
+                            .take_while(|p| p.starts_with(root))
+                            .find(|p| {
+                                fs::regular(&p.join(&self.paths.rules.discovery.package_marker))
+                                    && parent.starts_with(
+                                        p.join(&self.paths.rules.discovery.package_sources),
+                                    )
+                            })
+                        else {
+                            continue;
+                        };
+                        if !self_rust(path, owner, mode, &mut |mut item| {
+                            item.rule = Some(rule.clone());
+                            emit(item)
+                        })? {
                             return Ok(Visit::Stop);
                         }
-                    } else if !self_rust(path, &project, mode, emit)? {
-                        return Ok(Visit::Stop);
+                        return Ok(Visit::Prune);
                     }
-                    return Ok(if decision.selects {
-                        descend
-                    } else {
-                        Visit::Prune
-                    });
-                }
-                kind = match name.as_ref() {
-                    "node_modules" if fs::regular(&parent.join("package.json")) => Some(Kind::Node),
-                    ".dart_tool" if fs::regular(&parent.join("pubspec.yaml")) => Some(Kind::Dart),
-                    ".gradle"
-                        if ["gradlew", "settings.gradle", "settings.gradle.kts"]
-                            .iter()
-                            .any(|name| fs::regular(&parent.join(name))) =>
-                    {
-                        Some(Kind::Gradle)
+                    Adapter::Rust => {
+                        let project = guard::project(parent, &self.paths.home);
+                        let mut send = |mut item: Candidate| {
+                            item.rule = Some(rule.clone());
+                            emit(item)
+                        };
+                        let keep_going = if mode == Mode::ManualBuilds {
+                            send(Candidate::new(Kind::Rust, path.into(), project))?
+                        } else {
+                            self_rust(path, &project, mode, &mut send)?
+                        };
+                        if !keep_going {
+                            return Ok(Visit::Stop);
+                        }
+                        prune = true;
                     }
-                    "build" if fs::regular(&parent.join("pubspec.yaml")) => Some(Kind::Flutter),
-                    "build"
-                        if ["build.gradle", "build.gradle.kts"]
-                            .iter()
-                            .any(|name| fs::regular(&parent.join(name))) =>
-                    {
-                        Some(Kind::Gradle)
+                    Adapter::Cmake if package => {
+                        if let Some(owner) = path
+                            .ancestors()
+                            .skip(1)
+                            .take_while(|p| p.starts_with(root))
+                            .find(|p| {
+                                fs::regular(&p.join(&self.paths.rules.discovery.package_marker))
+                                    || fs::exists(&p.join(".git"))
+                            })
+                            && cmake(path, Some(owner)).is_ok()
+                        {
+                            let mut item = Candidate::new(
+                                Kind::PackageCmake,
+                                path.into(),
+                                guard::project(owner, &self.paths.home),
+                            );
+                            item.target = Some(owner.into());
+                            whole = Some(item);
+                        }
                     }
-                    ".venv" | "venv"
-                        if fs::regular(&path.join("pyvenv.cfg"))
-                            && matches!(mode, Mode::ManualBuilds) =>
-                    {
-                        Some(Kind::Venv)
+                    Adapter::Cmake | Adapter::CmakeOutputs => {
+                        let Ok(source) = cmake(path, None) else {
+                            continue;
+                        };
+                        let project = guard::project(&source, &self.paths.home);
+                        if adapter == Adapter::Cmake {
+                            let mut item = Candidate::new(Kind::Cmake, path.into(), project);
+                            item.rule = Some(rule.clone());
+                            whole = Some(item);
+                        } else if mode != Mode::Incremental
+                            && !rule.outputs(path, &project, emit)?
+                        {
+                            return Ok(Visit::Stop);
+                        }
                     }
-                    _ => None,
-                };
-                if fs::regular(&path.join("meson-private/coredata.dat")) {
-                    kind = Some(Kind::Meson);
+                    Adapter::Generated | Adapter::FlutterCache => {
+                        if mode == Mode::Incremental
+                            || (adapter == Adapter::FlutterCache && mode == Mode::ManualBuilds)
+                        {
+                            continue;
+                        }
+                        let kind = if adapter == Adapter::FlutterCache {
+                            Kind::FlutterCache
+                        } else {
+                            Kind::Generated
+                        };
+                        if !rule.visit(path, &mut |output| {
+                            let mut item = Candidate::new(
+                                kind,
+                                output,
+                                guard::project(parent, &self.paths.home),
+                            );
+                            item.rule = Some(rule.clone());
+                            item.target = Some(path.into());
+                            let Some(locks) = rule.locks(&item.path) else {
+                                return Ok(true);
+                            };
+                            item.locks = locks;
+                            emit(item)
+                        })? {
+                            return Ok(Visit::Stop);
+                        }
+                    }
+                    Adapter::Maven | Adapter::PubCmake => unreachable!(),
+                    other => {
+                        let kind = match other {
+                            Adapter::Node => Kind::Node,
+                            Adapter::Dart => Kind::Dart,
+                            Adapter::Flutter => Kind::Flutter,
+                            Adapter::Gradle => Kind::Gradle,
+                            Adapter::Venv => Kind::Venv,
+                            Adapter::Meson => Kind::Meson,
+                            _ => unreachable!(),
+                        };
+                        if whole.is_none() || kind == Kind::Meson {
+                            let mut item = Candidate::new(
+                                kind,
+                                path.into(),
+                                guard::project(parent, &self.paths.home),
+                            );
+                            item.rule = Some(rule.clone());
+                            whole = Some(item);
+                        }
+                    }
                 }
             }
-            if fs::regular(&path.join("CMakeCache.txt")) {
-                if package {
-                    let owner = path
-                        .ancestors()
-                        .skip(1)
-                        .take_while(|p| p.starts_with(root))
-                        .find(|p| fs::regular(&p.join("PKGBUILD")) || fs::exists(&p.join(".git")));
-                    if let Some(owner) = owner
-                        && cmake(path, Some(owner)).is_ok()
-                    {
-                        kind = Some(Kind::PackageCmake);
-                        source = owner.into();
-                        target = Some(owner.into());
-                    }
-                } else if let Ok(home) = cmake(path, None) {
-                    kind = Some(Kind::Cmake);
-                    source = home;
+            if let Some(item) = whole {
+                if mode != Mode::Incremental && !emit(item)? {
+                    return Ok(Visit::Stop);
                 }
+                prune = true;
             }
-            if let Some(kind) = kind {
-                if !matches!(mode, Mode::Incremental) {
-                    if matches!(mode, Mode::Builds | Mode::Inventory)
-                        && matches!(kind, Kind::Dart | Kind::Flutter)
-                        && !flutter_caches(parent, path, kind, &self.paths.home, emit)?
-                    {
-                        return Ok(Visit::Stop);
-                    }
-                    let mut candidate = Candidate::new(
-                        kind,
-                        path.into(),
-                        guard::project(&source, &self.paths.home),
-                    );
-                    candidate.target = target;
-                    if !emit(candidate)? {
-                        return Ok(Visit::Stop);
-                    }
-                }
+            if prune {
                 return Ok(if decision.selects {
                     descend
                 } else {
                     Visit::Prune
                 });
             }
-            if matches!(
-                name.as_ref(),
-                "target" | "node_modules" | ".dart_tool" | ".gradle"
-            ) || external && matches!(name.as_ref(), ".venv" | "venv")
+            let discovery = &self.paths.rules.discovery;
+            if discovery.prune.iter().any(|n| n == &name)
+                || external && discovery.external_prune.iter().any(|n| n == &name)
             {
                 return Ok(Visit::Prune);
             }
@@ -460,51 +421,16 @@ pub fn dirs(path: &Path, mut f: impl FnMut(PathBuf) -> Result<bool>) -> Result<b
     fs::for_children(path, |p| if fs::directory(&p) { f(p) } else { Ok(true) })
 }
 pub fn pub_cmake(path: &Path, package: &Path) -> bool {
-    let android = package.join("android");
-    fs::regular(&package.join("pubspec.yaml"))
-        && gradle(&android)
-        && path
-            .strip_prefix(android.join(".cxx"))
-            .is_ok_and(|p| p.components().count() == 3)
-        && fs::regular(&path.join("android_gradle_build.json"))
-        && cmake(path, None).is_ok_and(|source| {
-            source.starts_with(package) && !source.starts_with(android.join(".cxx"))
-        })
-}
-pub fn flutter_cache(path: &Path, app: &Path) -> bool {
-    if !fs::regular(&app.join("pubspec.yaml")) || !fs::directory(path) {
+    // Only generated native units whose source belongs to the package
+    // can pass through the runtime protection.
+    let Some(tree) = path.ancestors().nth(3) else {
         return false;
-    }
-    path == app.join(".dart_tool/flutter_build")
-        || path == app.join("build/test_cache")
-        || (path.file_name().is_some_and(|n| n == "intermediates")
-            && path.parent().and_then(Path::parent) == Some(app.join("build").as_path())
-            && gradle(&app.join("android")))
-}
-fn flutter_caches(
-    app: &Path,
-    path: &Path,
-    kind: Kind,
-    home: &Path,
-    emit: &mut impl FnMut(Candidate) -> Result<bool>,
-) -> Result<bool> {
-    let mut send = |dir: PathBuf| {
-        if !flutter_cache(&dir, app) {
-            return Ok(true);
-        }
-        let mut item = Candidate::new(Kind::FlutterCache, dir, guard::project(app, home));
-        item.target = Some(app.into());
-        emit(item)
     };
-    if kind == Kind::Dart {
-        return send(path.join("flutter_build"));
-    }
-    if !send(path.join("test_cache"))? {
-        return Ok(false);
-    }
-    dirs(path, |module| send(module.join("intermediates")))
+    tree.starts_with(package)
+        && tree != package
+        && cmake(path, None)
+            .is_ok_and(|source| source.starts_with(package) && !source.starts_with(tree))
 }
-
 pub fn split_profile(profile: &Path) -> bool {
     if fs::exists(&profile.join("build")) {
         return cargo_build(profile);
@@ -619,27 +545,6 @@ fn self_rust(
             profile(&nested, target, project, mode, emit)
         })
     })
-}
-pub fn gradle(path: &Path) -> bool {
-    [
-        "gradlew",
-        "settings.gradle",
-        "settings.gradle.kts",
-        "build.gradle",
-        "build.gradle.kts",
-    ]
-    .iter()
-    .any(|n| fs::regular(&path.join(n)))
-}
-fn version_name(name: &str) -> bool {
-    name.split('.').count() > 1
-        && name
-            .split('.')
-            .next()
-            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 fn hex(name: &str) -> bool {
     !name.is_empty()

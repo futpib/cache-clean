@@ -11,6 +11,7 @@ cargo build --release --locked
 scripts/install.sh
 cache-clean                         # seven-day dry run
 cache-clean --age 3d --apply
+cache-clean --audit                 # eligible space by rule, even on a healthy disk
 cache-clean --pressure              # preview low-space recovery
 cache-clean --pressure --apply      # stop once the high watermark is reached
 cache-clean --build-root ~/code --protect ~/code/important --verbose
@@ -78,6 +79,84 @@ to 64 KiB and each path list or table to 128 entries.
   and disables additional external discovery. Pressure mode accepts 1 to 32
   strictly decreasing ages, such as `pressure_ages = ["2w", "7d", "12h"]`.
   Manual runs keep their separate `--age` setting.
+
+### Auditing eligibility
+
+Run `cache-clean --audit` to preview **all** pressure stages on a healthy
+or full filesystem, even if the projection reaches the stop watermark.
+The report ranks selected bytes by rule and groups retained candidates by
+reason. Use `--audit -v` for paths and decisions or `--audit --config FILE`
+to preview a proposed set of rules. An audit never applies changes, runs
+Docker cleanup or updates retry state. It exits successfully after a complete
+scan regardless of the watermarks. Estimates exclude hard links.
+
+### Adding a rule
+
+Add a named table under `[rules]` in the user TOML. This example selects only
+numbered code generator caches with the expected index and object files.
+
+```toml
+[rules]
+dart_analysis = false
+
+[rules.local_codegen]
+at = "generated"
+parent = ["project.toml"]
+select = "objects/*"
+pattern = 'objects/[0-9]+'
+require = ["index"]
+allow_files = 'index|[a-z]+\.obj'
+block_processes = ["codegen*"]
+```
+
+Each user rule replaces the **whole** default with the same name. Set a
+name to `false` to disable that specific selector. Separate selectors can
+still cover a parent or child. Use `[protect]` or a negative `.cache-clean`
+pattern to retain a path across selectors. For example, the Flutter parent
+and its compiler cache have separate rules. Use `--print-defaults` to get
+the exact installed settings.
+
+- Choose `at` for a directory basename below the build roots or `root` for
+  a literal tool cache path with the same expansion as `[protect]`. The
+  generic selector works in either scope. `root` rules run with the tool
+  caches. A custom tool root under the XDG cache is reserved from ordinary
+  file-by-file cleanup. Use `tools` to tie a rule to existing tool switches.
+- `select` is a relative output path with up to eight components. A whole
+  component `*` matches one level. Absolute paths, upward traversal, and
+  recursive wildcards are rejected. Default output type is `directory`.
+  `file` and `either` are also available. `pattern` and `exclude_pattern`
+  are full matches on the selected relative path. `exclude` lists literal
+  relative paths. Use single-quoted TOML strings for regular expressions.
+- `markers` applies to the anchor and `parent` to its parent. `require`
+  applies to the selected unit. End directory markers with `/`. All listed
+  markers must exist. `parent_any` and `any_marker` accept alternatives.
+  A `parent:` prefix in `any_marker` checks the parent instead. With a
+  leading wildcard directory, `group_markers` and `group_any` check that
+  directory. `pressure_parent_any`, `pressure_require` and `retain_if` add
+  pressure-mode conditions.
+- `allow_files` restricts every file relative to the unit. Unexpected entries,
+  symlinks and subdirectories preserve the entire unit. Set `allow_dirs`
+  to permit matching directories. `members` and `member_markers` require
+  every direct subdirectory to match and have the specified contents.
+- `locks` lists paths to required existing lock files. `sibling_lock`
+  expands `{name}` relative to the unit's parent. `block_processes` matches
+  Linux process names with an optional trailing wildcard. The usual age,
+  use, lock, Git, policy, filesystem and ownership checks still apply.
+- The shipped tables use adapters for structural checks such as Cargo
+  fingerprints, Maven artifacts and CMake source identity. The CMake
+  output adapter scans a bounded prefix of each line in the specified
+  manifest. Its anchored expression captures one literal relative output.
+  The cleaner never runs project commands. Unknown schemas fail before
+  cleanup. A missing marker or unsupported layout preserves that candidate.
+
+The default rules also cover validated Dart analyzer buckets, Turbopack
+compiler caches beside Next.js manifests, Yarn dependencies with a lockfile,
+and static archives explicitly linked by a CMake-generated Ninja build.
+The legacy Gradle rule requires the observed 9.3.1 store layout and skips
+active Java or Gradle processes. Current transform stores need their
+per-entry locks. The `[discovery]` and `[processes]` tables hold traversal
+boundaries, package layout and process-name lists. Overriding a list
+replaces the whole list.
 
 ## Behavior carried over
 

@@ -32,4 +32,223 @@ codex = "~/.codex/packages"
 libexec = "~/.local/libexec"
 pnpm_global = "~/.local/share/pnpm/global"
 bun_global = "~/.bun/install/global"
-pub_global = { path = "~/.pub-cache", if_dir = "global_packages" }
+pub_global = { path = "~/.pub-cache", if_dir = "global_packages", allow_pub_cmake = true }
+
+# Discovery boundaries apply even when an individual rule is disabled.
+[discovery]
+package_marker = "PKGBUILD"
+package_sources = "src"
+prune = ["target", "node_modules", ".dart_tool", ".gradle"]
+external_prune = [".venv", "venv"]
+package_prune = ["pkg"]
+cache_barriers = [["pyvenv.cfg"], ["bin/"], ["package.json", "node_modules/"]]
+build_outputs = ["o", "gch", "a"]
+
+# Process names are matched against /proc/<pid>/comm. A trailing * matches a prefix.
+[processes]
+compilers = ["cargo", "rustc", "clippy-driver"]
+build_tools = ["java", "gradle", "flutter", "cmake", "ninja", "make", "gmake", "gradlew", "makepkg", "rustup", "sccache", "cc1plus", "clang", "clang++", "ld.lld", "ld", "xbuild", "dart*"]
+builders = ["npm", "pnpm", "bun", "node", "sh", "bash", "zsh", "fish", "dash", "perl", "ruby", "python*"]
+node = ["npm", "pnpm", "node"]
+bun = ["bun"]
+dart = ["dart*", "flutter"]
+gradle = ["gradle", "gradlew"]
+
+# Tool caches. Selectors are relative and * consumes one component.
+[rules.cargo_archives]
+root = "~/.cargo/registry/cache"
+tools = ["cargo"]
+select = "*/*"
+type = "file"
+pattern = '[^/]+/[^/]+\.crate'
+locks = ["~/.cargo/.package-cache", "~/.cargo/.package-cache-mutate"]
+
+[rules.cargo_sources]
+root = "~/.cargo/registry/src"
+tools = ["cargo"]
+select = "*/*"
+require = [".cargo-ok", "Cargo.toml"]
+locks = ["~/.cargo/.package-cache", "~/.cargo/.package-cache-mutate"]
+
+[rules.cargo_git]
+root = "~/.cargo/git"
+tools = ["cargo"]
+select = "*"
+locks = ["~/.cargo/.package-cache", "~/.cargo/.package-cache-mutate"]
+
+[rules.gradle]
+root = "~/.gradle/caches"
+tools = ["gradle"]
+select = "*"
+exclude_pattern = 'modules-2|[0-9]+\..*'
+
+[rules.gradle_sections]
+root = "~/.gradle/caches"
+tools = ["gradle"]
+select = "*/*"
+pattern = '[0-9]+\.[a-zA-Z0-9_.-]+/[^/]+'
+exclude_pattern = '[^/]+/transforms'
+
+[rules.gradle_locked_transforms]
+root = "~/.gradle/caches"
+tools = ["gradle"]
+select = "*/transforms/*"
+pattern = '[0-9]+\.[a-zA-Z0-9_.-]+/transforms/[0-9a-fA-F]{32,64}'
+sibling_lock = ".internal/locks/{name}.lock"
+
+[rules.gradle_modules]
+root = "~/.gradle/caches"
+tools = ["gradle"]
+select = "modules-2/files-2.1/*/*/*"
+adapter = "maven"
+locks = ["~/.gradle/caches/modules-2/modules-2.lock"]
+
+[rules.gradle_distributions]
+root = "~/.gradle/wrapper/dists"
+tools = ["gradle"]
+select = "*"
+
+[rules.npm]
+root = "~/.npm/_cacache"
+tools = ["npm"]
+select = "*"
+
+[rules.bun]
+root = "~/.bun/install/cache"
+tools = ["bun"]
+select = "*"
+type = "either"
+
+[rules.pub]
+root = "~/.pub-cache"
+tools = ["dart"]
+select = "*"
+exclude = ["hosted"]
+
+[rules.pub_native]
+root = "~/.pub-cache/hosted/pub.dev"
+tools = ["dart", "gradle"]
+adapter = "pub_cmake"
+select = "*/android/.cxx/*/*/*"
+group_markers = ["pubspec.yaml"]
+group_any = ["android/gradlew", "android/settings.gradle", "android/settings.gradle.kts", "android/build.gradle", "android/build.gradle.kts"]
+require = ["android_gradle_build.json"]
+
+# Select complete verified buckets, never the analyzer's home.
+[rules.dart_analysis]
+root = "~/.dartServer/.analysis-driver"
+tools = ["dart"]
+select = "*"
+pattern = '[a-f0-9]{2}'
+allow_files = '[a-f0-9]{32}\.(linked|unlinked2?|resolved2?)(\.digest)?'
+
+# Older stores have no per-entry locks. Reject mixed or unknown layouts.
+[rules.gradle_transforms]
+root = "~/.gradle/caches"
+tools = ["gradle"]
+block_processes = ["java", "gradle*"]
+select = "*/transforms"
+pattern = '9\.3\.1/transforms'
+require = ["gc.properties"]
+members = '[0-9a-f]{32}'
+member_markers = ["metadata.bin", "results.bin", "transformed/"]
+allow_files = 'gc\.properties|[0-9a-f]{32}/(metadata\.bin|results\.bin|transformed/.+)'
+allow_dirs = '[0-9a-f]{32}(/transformed(/.+)?)?'
+
+# Projects. at matches a directory basename under a build root.
+[rules.rust]
+at = "target"
+adapter = "rust"
+any_marker = ["parent:Cargo.toml", ".rustc_info.json"]
+
+[rules.package_rust]
+at = "target"
+adapter = "package_rust"
+parent = ["Cargo.toml"]
+markers = [".rustc_info.json"]
+
+[rules.node]
+at = "node_modules"
+adapter = "node"
+parent = ["package.json"]
+pressure_parent_any = ["package-lock.json", "pnpm-lock.yaml", "bun.lock", "bun.lockb", "yarn.lock"]
+
+[rules.dart]
+at = ".dart_tool"
+adapter = "dart"
+parent = ["pubspec.yaml"]
+
+[rules.flutter]
+at = "build"
+adapter = "flutter"
+parent = ["pubspec.yaml"]
+retain_if = ["web/"]
+
+[rules.flutter_compiler]
+at = ".dart_tool"
+adapter = "flutter_cache"
+parent = ["pubspec.yaml"]
+select = "flutter_build"
+
+[rules.flutter_tests]
+at = "build"
+adapter = "flutter_cache"
+parent = ["pubspec.yaml"]
+select = "test_cache"
+
+[rules.flutter_android]
+at = "build"
+adapter = "flutter_cache"
+parent = ["pubspec.yaml"]
+parent_any = ["android/gradlew", "android/settings.gradle", "android/settings.gradle.kts", "android/build.gradle", "android/build.gradle.kts"]
+select = "*/intermediates"
+
+[rules.gradle_local]
+at = ".gradle"
+adapter = "gradle"
+parent_any = ["gradlew", "settings.gradle", "settings.gradle.kts"]
+
+[rules.gradle_build]
+at = "build"
+adapter = "gradle"
+parent_any = ["build.gradle", "build.gradle.kts"]
+
+[rules.python_venv]
+at = ".venv"
+adapter = "venv"
+markers = ["pyvenv.cfg"]
+manual_only = true
+
+[rules.python_venv_plain]
+at = "venv"
+adapter = "venv"
+markers = ["pyvenv.cfg"]
+manual_only = true
+
+[rules.meson]
+at = "*"
+adapter = "meson"
+markers = ["meson-private/coredata.dat"]
+pressure_require = ["build.ninja"]
+
+[rules.cmake]
+at = "*"
+adapter = "cmake"
+markers = ["CMakeCache.txt"]
+
+# Only generated outputs explicitly listed by the validated backend.
+[rules.cmake_archives]
+at = "*"
+adapter = "cmake_outputs"
+markers = ["CMakeCache.txt", "build.ninja"]
+manifest = "build.ninja"
+capture = '^build ([a-zA-Z0-9_./+-]+\.a): (?:C|CXX)_STATIC_LIBRARY_LINKER__[^ ]+ '
+
+# Works for both normal Next.js output and saved build directories.
+[rules.turbopack]
+at = "cache"
+parent = ["BUILD_ID", "build-manifest.json", "routes-manifest.json"]
+select = "turbopack/*"
+pattern = 'turbopack/v[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}'
+require = ["CURRENT", "LOG"]
+allow_files = 'CURRENT|LOG|[0-9a-f]{8}\.(sst|meta|del)'

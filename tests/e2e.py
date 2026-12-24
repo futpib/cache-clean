@@ -14,6 +14,16 @@ import tempfile
 import time
 import unittest
 
+# Real daemons on a developer machine can make idle-cache fixtures busy.
+# Keep the child processes and abstract run lock local to the test suite.
+if __name__ == "__main__" and shutil.which("bwrap") and not os.environ.get("CACHE_CLEAN_TEST_NAMESPACE"):
+    with tempfile.TemporaryDirectory(prefix="cache-clean-suite-") as space:
+        sandbox = ["bwrap", "--ro-bind", "/", "/", "--bind", space, space, "--proc", "/proc",
+                   "--dev", "/dev", "--unshare-pid", "--unshare-net", "--die-with-parent",
+                   "--setenv", "TMPDIR", space, "--setenv", "CACHE_CLEAN_TEST_NAMESPACE", "1", "--"]
+        if subprocess.run(sandbox + ["true"], stderr=subprocess.DEVNULL).returncode == 0:
+            sys.exit(subprocess.call(sandbox + [sys.executable, *sys.argv]))
+
 BINARY = str(Path(sys.argv.pop(1)).resolve())
 OLD = time.time() - 30 * 86400
 
@@ -763,6 +773,193 @@ yay = false
         self.assertFalse(session.exists())
         self.assertFalse(entry.exists())
         self.assertFalse((target / "debug/deps/artifact").exists(), output)
+
+    def test_configured_rule_needs_no_tool_code(self):
+        config = self.file(".config/cache-clean/config.toml", r"""
+[rules.local_codegen]
+at = "generated"
+parent = ["project.toml"]
+select = "objects/*"
+pattern = 'objects/[0-9]+'
+require = ["index"]
+allow_files = 'index|[a-z]+\.obj'
+block_processes = ["codegen*"]
+""")
+        self.file("code/sample/project.toml")
+        base = "code/sample/generated/objects/"
+        units = []
+        for name in ("1", "2", "3", "4", "5", "unknown"):
+            units.append(self.file(base + name + "/test.obj"))
+            if name != "2":
+                self.file(base + name + "/index")
+        self.file(base + "3/notes")
+        self.file("code/sample/.cache-clean", "!/generated/objects/4/\n")
+        elsewhere = self.file("code/other/generated/objects/1/index")
+        self.age()
+        helper = self.sleeping_tool("codegen-server", "/")
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertTrue(units[0].exists())
+        helper.terminate()
+        helper.wait()
+        args = ("--protect", str(units[4]))
+        dry = self.run_clean("-v", *args, pressure=True, expected=1)
+        self.assertIn("rule local_codegen matched", dry)
+        self.assertTrue(units[0].exists())
+        self.run_clean("--apply", *args, pressure=True, expected=1)
+        self.assertFalse(units[0].exists())
+        self.assertTrue(all(p.exists() for p in units[1:] + [elsewhere, config]))
+
+    def test_invalid_discovery_rules_fail_before_cleanup(self):
+        keep = self.file(".cache/app/disposable")
+        self.age()
+        for line in ('select = "../outside"', 'select = "/outside"', 'select = "**/nested"',
+                     'select = ".git"', 'select = ""', 'select = "*"\npattern = "["',
+                     'select = "*"\nrequire = ["../outside"]', 'select = "*"\nunknown = true',
+                     'select = "*"\nsibling_lock = "../{name}"', 'adapter = "unknown"'):
+            with self.subTest(rule=line):
+                self.file(".config/cache-clean/config.toml", '[rules.invalid]\nat = "app"\n' + line)
+                self.run_clean("--apply", expected=2)
+                self.assertTrue(keep.exists())
+
+    def test_dart_analysis_and_user_switches(self):
+        base = ".dartServer/.analysis-driver/"
+        cache = self.file(base + "ad/" + "ad" * 16 + ".resolved2.digest")
+        keep = [self.file(base + name) for name in ("be/notes", "ff/stale.linked", "settings")]
+        self.age()
+        config = self.file(".config/cache-clean/config.toml", "[tools]\ndart = false\n")
+        self.run_clean("--apply")
+        self.assertTrue(cache.exists())
+        config.write_text("[rules]\ndart_analysis = false\n")
+        self.run_clean("--apply")
+        self.assertTrue(cache.exists())
+        config.unlink()
+        helper = self.sleeping_tool("dart:analysis", "/")
+        self.run_clean("--apply")
+        self.assertTrue(cache.exists())
+        helper.terminate()
+        helper.wait()
+        self.run_clean("--apply")
+        self.assertFalse(cache.exists())
+        self.assertTrue(all(p.exists() for p in keep))
+
+    def test_next_compiler_cache_not_server_outputs(self):
+        def fixture(root, valid=True):
+            for name in ("BUILD_ID", "routes-manifest.json", "build-manifest.json", "server/index.js"):
+                if valid or name != "BUILD_ID":
+                    self.file(root + "/" + name)
+            cache = root + "/cache/turbopack/v16.3.5-ca2c75eb/"
+            for name in ("CURRENT", "LOG", "00000001.sst", "00000002.meta"):
+                out = self.file(cache + name)
+            return out
+        cache = fixture("code/app/.next")
+        incomplete = fixture("code/no-build", False)
+        custom = fixture("code/backup")
+        self.file(str(custom.parent / "private.txt"))
+        self.age()
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertFalse(cache.exists())
+        self.assertTrue((self.code / "app/.next/server/index.js").exists())
+        self.assertTrue(custom.exists())
+        self.assertTrue(incomplete.exists())
+
+    def test_gradle_transform_locks_are_mandatory(self):
+        base = ".gradle/caches/9.9.0/transforms/"
+        key = "abc0" * 8
+        lock = self.file(base + ".internal/locks/" + key + ".lock", "")
+        file = self.file(base + key + "/transformed/example.jar")
+        unknown = self.file(base + "abcd" * 8 + "/transformed/example.jar")
+        self.age()
+        with lock.open("r+") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.run_clean("--apply")
+            self.assertTrue(file.exists())
+        self.run_clean("--apply")
+        self.assertFalse(file.exists())
+        self.assertTrue(lock.exists())
+        self.assertTrue(unknown.exists())
+
+    def test_gradle_legacy_transform_layout_requires_all_markers(self):
+        root = ".gradle/caches/9.3.1/transforms/"
+        self.file(root + "gc.properties", "")
+        base = root + "a" * 32 + "/"
+        file = self.file(base + "transformed/example.jar")
+        self.file(base + "metadata.bin")
+        self.age()
+        self.run_clean("--apply")
+        self.assertTrue(file.exists())
+        self.file(base + "results.bin")
+        unexpected = self.file(root + ".internal/locks/other.lock")
+        self.age()
+        self.run_clean("--apply")
+        self.assertTrue(file.exists())
+        shutil.rmtree(unexpected.parents[1])
+        self.age()
+        helper = self.sleeping_tool("java", "/")
+        self.run_clean("--apply")
+        self.assertTrue(file.exists())
+        helper.terminate()
+        helper.wait()
+        output = self.run_clean("--apply", "-v")
+        self.assertFalse(file.exists(), output[-2000:])
+
+    def test_manifest_outputs_are_relative_and_only_generated_archives(self):
+        root = self.cmake()
+        self.file("code/cmake/build/.cache-clean", "!/saved.a\n")
+        self.file("code/cmake/build/nested/.git/HEAD")
+        paths = ["lib/demo.a", "saved.a", "unlisted.a", "nested/private.a", "link.a", "tracked.a"]
+        files = [self.file("code/cmake/build/" + name) for name in paths]
+        outside = self.file("code/cmake/outside.a")
+        self.git("init", "-q")
+        self.git("add", "code/cmake/build/tracked.a")
+        with (root / "build.ninja").open("a") as stream:
+            for name in ["lib/demo.a", "saved.a", "nested/private.a", "../outside.a", "tracked.a"]:
+                stream.write(f"build {name}: CXX_STATIC_LIBRARY_LINKER__demo test.o\n")
+            stream.write("build link.a: CUSTOM_COMMAND input\n")
+        self.age()
+        builder = self.sleeping_tool("ninja", root)
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertTrue(files[0].exists())
+        builder.terminate()
+        builder.wait()
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertFalse(files[0].exists())
+        self.assertTrue(all(p.exists() for p in files[1:] + [outside, root / "CMakeCache.txt"]))
+
+    def test_audit_checks_healthy_disk_without_applying_or_writing_state(self):
+        self.file("code/app/package.json", "{}")
+        self.file("code/app/yarn.lock")
+        dep = self.file("code/app/node_modules/pkg/index.js", size=65536)
+        self.age()
+        args = ("--filesystem", str(self.home), "--low-watermark", "1MiB", "--high-watermark", "2MiB")
+        run = lambda *extra: subprocess.run([BINARY, "--audit", *args, *extra],
+                                           env=self.env, cwd="/", capture_output=True, text=True, timeout=60)
+        self.assertEqual(run("--apply").returncode, 2)
+        result = run("--retry-after", "300")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("eligible node: 1 unit(s)", result.stdout)
+        self.assertIn(f"({dep.stat().st_blocks * 512} bytes)", result.stdout)
+        self.assertNotIn("would-remove", result.stdout)
+        self.assertIn("rule node matched", run("-v").stdout)
+        self.assertFalse((self.home / "state/cache-clean/pressure.json").exists())
+        self.assertTrue(dep.exists())
+
+    def test_legacy_rules_can_be_disabled_or_relocated(self):
+        keep = self.file("code/app/node_modules/package/output")
+        self.file("code/app/package.json")
+        old = self.file(".npm/_cacache/archive/output")
+        cache = self.file("custom/entries/archive/output")
+        self.file(".config/cache-clean/config.toml", """
+[rules]
+node = false
+[rules.npm]
+root = "~/custom/entries"
+select = "*"
+""")
+        self.age()
+        self.run_clean("--apply")
+        self.assertTrue(keep.exists())
+        self.assertTrue(old.exists())
+        self.assertFalse(cache.exists())
 
     def test_retry_cooldown(self):
         self.run_clean("--apply", "--retry-after", "300", pressure=True, expected=1)
