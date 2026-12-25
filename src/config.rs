@@ -1,7 +1,8 @@
 use crate::{
     cli::{Args, duration},
+    discover::Mode,
     fs,
-    rules::{Discovery, ProcessNames, Rules, ToolGuard, record},
+    rules::{Discovery, ProcessNames, Rules, ToolGuard, layout, record},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -22,6 +23,9 @@ struct Config {
     build_roots: Vec<String>,
     package_caches: BTreeMap<String, bool>,
     pressure_ages: Vec<String>,
+    pressure_stages: Vec<StageSpec>,
+    layouts: BTreeMap<String, layout::Layout>,
+    trees: BTreeMap<String, layout::Tree>,
     tools: BTreeMap<String, bool>,
     tool_guards: BTreeMap<String, ToolGuard>,
     records: BTreeMap<String, record::BuildRecord>,
@@ -30,6 +34,73 @@ struct Config {
     discovery: Discovery,
     processes: BTreeMap<String, Vec<String>>,
     rules: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Ages {
+    First,
+    Rest,
+    All,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StageSpec {
+    classes: Vec<Mode>,
+    label: String,
+    ages: Ages,
+}
+
+#[derive(Clone)]
+pub struct Stage {
+    pub classes: Vec<Mode>,
+    pub label: String,
+    pub age: u64,
+}
+
+fn stages(specs: Vec<StageSpec>, ages: &[u64]) -> Result<Vec<Stage>> {
+    ensure!(
+        (1..=32).contains(&specs.len()),
+        "invalid pressure_stages count"
+    );
+    let mut stages = Vec::new();
+    for spec in specs {
+        ensure!(
+            !spec.classes.is_empty()
+                && spec.classes.len() <= 3
+                && !spec.label.is_empty()
+                && spec.label.len() <= 128
+                && !spec.label.chars().any(char::is_control),
+            "invalid pressure stage"
+        );
+        let slice = match spec.ages {
+            Ages::First => &ages[..1],
+            Ages::Rest => &ages[1..],
+            Ages::All => ages,
+        };
+        for &age in slice {
+            stages.push(Stage {
+                classes: spec.classes.clone(),
+                label: spec.label.clone(),
+                age,
+            });
+        }
+    }
+    for class in [Mode::Caches, Mode::Early, Mode::Builds] {
+        let scheduled = stages.iter().flat_map(|stage| {
+            stage
+                .classes
+                .iter()
+                .filter(move |&&c| c == class)
+                .map(|_| stage.age)
+        });
+        ensure!(
+            scheduled.eq(ages.iter().copied()),
+            "pressure_stages must visit {class:?} once per age, oldest first"
+        );
+    }
+    Ok(stages)
 }
 
 #[derive(Deserialize)]
@@ -50,6 +121,7 @@ enum Protection {
 #[derive(Clone)]
 pub struct Paths {
     pub home: PathBuf,
+    pub stages: std::sync::Arc<[Stage]>,
     pub cache: PathBuf,
     pub roots: Vec<PathBuf>,
     pub packages: Vec<PathBuf>,
@@ -205,6 +277,7 @@ impl Paths {
             (1..=32).contains(&ages.len()) && ages.windows(2).all(|pair| pair[0] > pair[1]),
             "pressure_ages must contain 1 to 32 strictly decreasing durations"
         );
+        let stages = stages(settings.pressure_stages, &ages)?.into();
         let cache = fs::absolute(
             &env::var_os("XDG_CACHE_HOME")
                 .map(PathBuf::from)
@@ -275,11 +348,13 @@ impl Paths {
             settings.rules,
             settings.presets,
             record::load(settings.records)?,
+            layout::load(settings.trees, settings.layouts)?,
             &expand,
         )?);
         Ok((
             Self {
                 home,
+                stages,
                 cache,
                 roots,
                 packages,

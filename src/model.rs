@@ -10,9 +10,7 @@ pub enum Kind {
     Tool,
     Declared,
     Generated,
-    Profile,
-    CargoBuild,
-    Incremental,
+    BuildUnit(usize),
     Project,
     PackageBuild,
     GroupBuild,
@@ -24,9 +22,7 @@ impl Kind {
             Self::Tool => "tool",
             Self::Declared => "declared",
             Self::Generated => "generated",
-            Self::CargoBuild => "cargo-build",
-            Self::Profile => "rust-profile",
-            Self::Incremental => "incremental",
+            Self::BuildUnit(_) => "build",
             Self::Project => "project",
             Self::PackageBuild => "build",
             Self::GroupBuild => "group-build",
@@ -64,12 +60,19 @@ impl Candidate {
             manifest: None,
         }
     }
+    pub fn unit(&self) -> Option<&crate::rules::layout::BuildUnit> {
+        let Kind::BuildUnit(index) = self.kind else {
+            return None;
+        };
+        self.rule.as_ref()?.layout.as_ref()?.units.get(index)
+    }
+    pub fn early(&self) -> bool {
+        self.unit()
+            .is_some_and(|u| u.class == crate::discover::Mode::Early)
+    }
     pub fn label(&self) -> &str {
-        if matches!(
-            self.kind,
-            Kind::Profile | Kind::CargoBuild | Kind::Incremental
-        ) {
-            return self.kind.label();
+        if let Some(unit) = self.unit() {
+            return &unit.label;
         }
         self.rule
             .as_ref()

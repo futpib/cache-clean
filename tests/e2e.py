@@ -406,6 +406,165 @@ yay = false
         self.assertFalse((target / "debug/deps/artifact").exists())
         self.assertTrue((target / "debug/.cargo-lock").exists())
 
+    def test_profiles_require_valid_metadata_and_session_locks(self):
+        targets = []
+        for i, data in enumerate(("broken", '{"rustc_fingerprint":false,"outputs":{}}',
+                                  '{"rustc_fingerprint":1,"outputs":[]}', '{"outputs":{}}')):
+            target, session = self.rust(f"broken{i}")
+            (target / ".rustc_info.json").write_text(data)
+            targets.append((target, session))
+        target, session = self.rust("locked", "other/debug")
+        lock = session.parent / "s-abc-def.lock"
+        lock.rename(lock.with_name("s-abc-other.lock"))
+        self.age()
+        self.run_clean("--apply", pressure=True, expected=1)
+        for root, entry in targets + [(target / "other", session)]:
+            self.assertTrue(entry.exists())
+            self.assertTrue((root / "debug/deps/artifact").exists())
+        lock.with_name("s-abc-other.lock").rename(lock)
+        self.age()
+        for locker in (fcntl.lockf, fcntl.flock):
+            with lock.open("r+") as stream:
+                locker(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.run_clean("--apply", pressure=True, expected=1)
+                self.assertTrue(session.exists() and (target / "other/debug/deps/artifact").exists())
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertTrue(lock.exists())
+        self.assertFalse(session.exists() or (target / "other/debug/deps/artifact").exists())
+
+    def test_split_profile_with_only_sessions_needs_ancestor_tag(self):
+        target, session = self.rust("split", "triple/debug")
+        profile = target / "triple/debug"
+        shutil.rmtree(profile / ".fingerprint")
+        for name in (".cargo-build-lock", ".cargo-artifact-lock"):
+            self.file(profile / name, "")
+        tag = self.file(target / "CACHEDIR.TAG", "created by cargo")
+        self.age()
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertTrue(session.exists())
+        tag.write_text("Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo")
+        self.age()
+        self.run_clean("--apply", pressure=True, expected=1)
+        self.assertFalse(session.exists())
+        self.assertTrue((profile / "deps/artifact").exists())
+
+    def test_custom_layout_uses_checks_locks_and_configured_stages(self):
+        self.file(".config/cache-clean/config.toml", r"""
+pressure_ages = ["2d", "1d"]
+pressure_stages = [
+  { classes = ["early"], ages = "all", label = "tiles" },
+  { classes = ["caches"], ages = "all", label = "ordinary" },
+  { classes = ["builds"], ages = "all", label = "albums" },
+]
+[rules.renderer]
+at = "render"
+select = "."
+markers = ["meta"]
+layout = "graphics"
+pressure_only = true
+[layouts.graphics]
+groups = ["profiles/*"]
+check = "render_root"
+[[layouts.graphics.units]]
+class = "early"
+label = "tiles"
+group = "version"
+select = "tiles/*"
+check = "tile"
+locks = ["shared.lock"]
+optional_locks = ["writer.lock"]
+activity = ["project_builders"]
+[[layouts.graphics.units]]
+class = "builds"
+label = "album"
+group = "version"
+select = "album"
+check = "album"
+locks = ["album/writer.guard"]
+activity = ["project"]
+[trees.render_root]
+json = { file = "meta", fields = { format = "integer", config = "object" } }
+[trees.version]
+any_of = ["old", "new"]
+[trees.old]
+markers = ["version1"]
+[trees.new]
+markers = ["version2"]
+[trees.tile]
+name = '([a-z]+)-[0-9]+'
+sibling_lock = "owner-{capture}.lock"
+any_of = ["done", "partial"]
+[trees.done]
+markers = ["done"]
+allow_files = 'done|[0-9]+\.png'
+[trees.partial]
+name = '.*-0'
+allow_files = 'partial'
+[trees.album]
+directories = "page"
+allow_files = 'writer\.guard'
+nonempty = true
+[trees.page]
+name = 'page-[0-9]+'
+allow_files = 'preview'
+nonempty = true
+""")
+        root = self.code / "demo/render"
+        group = root / "profiles/v2"
+        self.file(root / "meta", '{"format":1,"config":{}}')
+        self.file(group / "version2")
+        locks = [self.file(group / name, "") for name in
+                 ("shared.lock", "writer.lock", "tiles/owner-blue.lock")]
+        partial = self.file(group / "tiles/blue-0/partial")
+        complete = self.file(group / "tiles/blue-1/done")
+        keep = [self.file(group / "tiles/blue-2/partial"),
+                self.file(group / "tiles/red-3/done"), self.file(group / "album/page-1/preview")]
+        guard = self.file(group / "album/writer.guard", size=65536)
+        identity = guard.stat().st_ino
+        preview_kib = keep[2].stat().st_blocks // 2
+        unexpected = self.file(group / "album/page-1/personal")
+        self.age()
+        self.run_clean("--apply")
+        self.assertTrue(partial.exists() and complete.exists())
+        for path in locks:
+            with path.open("r+") as stream:
+                fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.run_clean("--apply", pressure=True, expected=1)
+                self.assertTrue(partial.exists() and complete.exists())
+        self.assertTrue(all(path.exists() for path in keep + [unexpected]))
+        unexpected.unlink()
+        locks[1].unlink()
+        self.age()
+        output = self.run_clean("--apply", pressure=True, expected=1)
+        self.assertLess(output.index("removed tiles "), output.index("stage 3: ordinary"))
+        self.assertLess(output.index("stage 3: ordinary"), output.index("removed album "))
+        self.assertFalse(partial.exists() or complete.exists() or keep[2].exists())
+        self.assertTrue(all(p.exists() for p in keep[:2] + [locks[0], locks[2]]))
+        self.assertEqual(guard.stat().st_ino, identity)
+        self.assertIn(f"removed album {guard.parent} ({preview_kib} KiB,", output)
+
+    def test_invalid_layouts_and_stages_abort_before_any_deletion(self):
+        item = self.file(".cache/valuable/data")
+        self.age()
+        for invalid in (
+            'pressure_stages = []',
+            'pressure_stages = [{classes=["early","caches"], ages="all", label="incomplete"}]',
+            'pressure_stages = [{classes=["early","early","builds"], ages="all", label="duplicate"}]',
+            '[trees.loop]\ndirectories="loop"',
+            '[trees.one]\nany_of=["two"]\n[trees.two]\nchildren={part="one"}',
+            '[trees.empty]',
+            '[trees.x]\nchildren={".."="rust_session"}',
+            '[trees.x]\nname="(.*)"\nsibling_lock="../{capture}.lock"',
+            '[trees.x]\nname=".*"\nsibling_lock="{capture}.lock"',
+            '[trees.x]\njson={file="../meta",fields={kind="object"}}',
+            '[trees.x]\nany_of=["unknown"]',
+            '[layouts.x]\ngroups=["*"]\ncheck="rust_target"\nunits=[]',
+            '[rules.x]\nat="out"\nmarkers=["meta"]\nselect="."\nlayout="unknown"'):
+            with self.subTest(invalid=invalid):
+                self.file(".config/cache-clean/config.toml", invalid)
+                self.run_clean("--apply", expected=2)
+                self.assertTrue(item.exists())
+
     def test_running_artifact_only_protects_its_profile(self):
         target, _ = self.rust(profile="debug")
         self.rust(profile="release")

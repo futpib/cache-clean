@@ -425,17 +425,23 @@ pub fn lock(file: &File) -> Result<()> {
     }
     Ok(())
 }
-pub const CARGO_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
-pub fn lock_name(path: &Path) -> bool {
+pub fn lock_name(path: &Path, names: &[String]) -> bool {
     let name = path.file_name().unwrap_or_default().as_bytes();
-    CARGO_LOCKS.iter().any(|n| n.as_bytes() == name)
+    names.iter().any(|n| n.as_bytes() == name)
         || name.ends_with(b".lock")
         || name.ends_with(b".lck")
 }
 
+// Template-derived and explicitly declared locks can have arbitrary names.
+#[derive(Clone, Copy)]
+pub struct HeldLocks<'a> {
+    pub names: &'a [String],
+    pub identities: &'a HashSet<(u64, u64)>,
+}
+
 // Deletion stays anchored to directory descriptors. Replacing a directory with
 // a symlink during cleanup cannot redirect unlinkat to another tree.
-pub fn remove(path: &Path, identity: (u64, u64), keep_locks: bool) -> Result<()> {
+pub fn remove(path: &Path, identity: (u64, u64), keep_locks: Option<HeldLocks<'_>>) -> Result<()> {
     let parent = open(
         path.parent().context("no parent")?,
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOATIME,
@@ -455,7 +461,7 @@ fn remove_at(
     name: &std::ffi::OsStr,
     device: u64,
     inode: Option<u64>,
-    keep_locks: bool,
+    keep_locks: Option<HeldLocks<'_>>,
     depth: usize,
 ) -> Result<bool> {
     ensure!(depth <= MAX_DEPTH, "deletion depth limit");
@@ -478,7 +484,10 @@ fn remove_at(
         "changed identity, owner or filesystem"
     );
     ensure!(name != ".git" && name != POLICY, "protected descendant");
-    if keep_locks && lock_name(Path::new(name)) {
+    if keep_locks.is_some_and(|held| {
+        lock_name(Path::new(name), held.names)
+            || held.identities.contains(&(stat.st_dev, stat.st_ino))
+    }) {
         return Ok(false);
     }
     let is_dir = stat.st_mode & libc::S_IFMT == libc::S_IFDIR;

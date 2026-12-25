@@ -1,7 +1,7 @@
 use crate::{
     cli::{Args, watermark},
     config::Paths,
-    discover::{self, Discover, Mode},
+    discover::{Discover, Mode},
     external,
     fs::{self, Visit},
     guard::{self, Bloom, Git, Processes},
@@ -162,7 +162,7 @@ impl Cleaner {
         }
         self.busy(
             item,
-            self.args.apply && !matches!(item.kind, Kind::Cache | Kind::Incremental),
+            self.args.apply && item.kind != Kind::Cache && !item.early(),
         )
     }
     fn protected(&self, item: &Candidate) -> bool {
@@ -172,7 +172,8 @@ impl Cleaner {
             self.paths.protected(&item.path)
         }
     }
-    fn inspect(&mut self, item: &Candidate, preflight: bool) -> Result<Usage> {
+    fn inspect(&mut self, item: &Candidate, locks: Option<&Locks>) -> Result<Usage> {
+        let preflight = locks.is_some();
         self.progress.check("inspect", &item.path);
         ensure!(
             !self.protected(item) && !self.was_removed(&item.path),
@@ -240,7 +241,11 @@ impl Cleaner {
             };
             usage.used = usage.used.max(used);
             // Another candidate or a retained path may still own these blocks.
-            if metadata.is_file() && metadata.nlink() == 1 && !fs::lock_name(path) {
+            if metadata.is_file()
+                && metadata.nlink() == 1
+                && !fs::lock_name(path, &self.paths.rules.discovery.lock_names)
+                && !locks.is_some_and(|l| l.identities.contains(&(metadata.dev(), metadata.ino())))
+            {
                 usage.bytes = usage
                     .bytes
                     .saturating_add(metadata.blocks().saturating_mul(512));
@@ -257,16 +262,11 @@ impl Cleaner {
         Ok(usage)
     }
     fn valid(&self, item: &Candidate) -> Result<bool> {
-        let path = &item.path;
-        let parent = path.parent().context("missing parent")?;
-        if matches!(
-            item.kind,
-            Kind::Profile | Kind::Incremental | Kind::CargoBuild
-        ) && self
-            .paths
-            .packages
-            .iter()
-            .any(|root| item.project.starts_with(root))
+        if matches!(item.kind, Kind::BuildUnit(_))
+            && item
+                .rule
+                .as_ref()
+                .is_some_and(|r| r.spec.scope == crate::rules::Scope::Package)
         {
             let target = item.target.as_deref().context("missing package target")?;
             ensure!(
@@ -290,29 +290,12 @@ impl Cleaner {
         Ok(match item.kind {
             Kind::Cache | Kind::Tool | Kind::Declared => true,
             Kind::Generated | Kind::Project | Kind::GroupBuild => item.rule.is_some(),
-            Kind::CargoBuild => {
-                let target = item.target.as_deref().context("missing target")?;
-                rust_info(target)?;
-                path.file_name().is_some_and(|n| n == "build") && discover::cargo_build(parent)
-            }
+            Kind::BuildUnit(_) => item.unit().is_some(),
             Kind::PackageBuild => {
                 let package = item.target.as_deref().context("missing package")?;
                 item.rule.is_some()
                     && (fs::regular(&package.join(&self.paths.rules.discovery.package_marker))
                         || fs::exists(&package.join(".git")))
-            }
-            Kind::Incremental => {
-                validate_session(path, item.target.as_deref().context("missing target")?)?;
-                true
-            }
-            Kind::Profile => {
-                let target = item.target.as_deref().context("missing target")?;
-                profile(path, target, false)?;
-                let sessions = path.join("incremental");
-                if fs::exists(&sessions) {
-                    validate_sessions(&sessions, target)?;
-                }
-                true
             }
         })
     }
@@ -321,28 +304,22 @@ impl Cleaner {
         for lock in &item.locks {
             locks.add(lock)?;
         }
-        if matches!(item.kind, Kind::Incremental | Kind::CargoBuild) {
-            let profile = if item.kind == Kind::Incremental {
-                locks.add(&session_lock(&item.path)?)?;
-                item.path
-                    .ancestors()
-                    .nth(3)
-                    .context("invalid incremental path")?
-            } else {
-                item.path.parent().context("missing Cargo profile")?
-            };
-            for name in fs::CARGO_LOCKS {
-                let path = profile.join(name);
-                if name == ".cargo-lock" || fs::exists(&path) {
-                    locks.add(&path)?;
-                }
-            }
+        if matches!(item.kind, Kind::BuildUnit(_)) {
+            let layout = item
+                .rule
+                .as_ref()
+                .and_then(|r| r.layout.as_ref())
+                .context("missing build layout")?;
+            ensure!(
+                layout.verify(item, &mut |path| locks.add(path))?,
+                "unrecognized build layout"
+            );
         }
         if item.kind != Kind::Cache {
             let device = std::fs::symlink_metadata(&item.path)?.dev();
             fs::walk(&item.path, device, true, &mut |path, meta| {
                 self.progress.check("check locks", path);
-                if meta.is_file() && fs::lock_name(path) {
+                if meta.is_file() && fs::lock_name(path, &self.paths.rules.discovery.lock_names) {
                     locks.add(path)?;
                 }
                 Ok(Visit::Descend)
@@ -364,9 +341,9 @@ impl Cleaner {
             ensure!(!self.busy_before_removal(&item)?, "in use");
             let scope = item.path.parent().unwrap();
             ensure!(!self.git.tracked(&item.path, scope)?, "Git tracked");
-            let _locks = self.locks(&item)?;
+            let locks = self.locks(&item)?;
             ensure!(self.valid(&item)?, "unrecognized build");
-            let usage = self.inspect(&item, true)?;
+            let usage = self.inspect(&item, Some(&locks))?;
             if let Some(previous) = selected {
                 ensure!(
                     usage.dev == previous.dev
@@ -381,7 +358,10 @@ impl Cleaner {
                 fs::remove(
                     &item.path,
                     (usage.dev, usage.ino),
-                    !matches!(item.kind, Kind::Cache | Kind::Incremental),
+                    (item.kind != Kind::Cache).then_some(fs::HeldLocks {
+                        names: &self.paths.rules.discovery.lock_names,
+                        identities: &locks.identities,
+                    }),
                 )?;
                 if let Some(mut stamp) = parent
                     && let Ok(meta) = std::fs::symlink_metadata(scope)
@@ -474,7 +454,7 @@ impl Cleaner {
     }
     fn remember_parent(&self, path: &Path, kind: Kind) -> Option<ParentStamp> {
         // Only the immediate parent changes when removing a unit. Keep early
-        // session timestamps until profile cleanup, even after large batches.
+        // child timestamps until parent cleanup, even after large batches.
         if !self.args.pressure
             || kind == Kind::Cache
             || path == self.paths.home
@@ -496,7 +476,7 @@ impl Cleaner {
         }
         // After an exhausted attempt both inventories are usually needed.
         // Share discovery only. Selection and preflight still run at each stage.
-        let mode = if mode == Mode::Incremental && self.leaves.retry() {
+        let mode = if mode == Mode::Early && !self.inventoried[1] && self.leaves.retry() {
             Mode::Inventory
         } else {
             mode
@@ -514,7 +494,7 @@ impl Cleaner {
         let before = discovery.leaves.hits;
         log("discovering build units (bounded inventory)");
         discovery.scan(mode, &mut |item| {
-            let slot = &mut self.inventories[usize::from(item.kind != Kind::Incremental)];
+            let slot = &mut self.inventories[usize::from(!item.early())];
             if let Some(items) = slot {
                 if items.len() == MAX_INVENTORY {
                     *slot = None;
@@ -551,7 +531,7 @@ impl Cleaner {
         }
         let result = (|| -> Result<()> {
             ensure!(!self.busy(&item, false)?, "in use");
-            item.usage = self.inspect(&item, false)?;
+            item.usage = self.inspect(&item, None)?;
             ensure!(
                 item.usage.bytes > 0 && item.usage.used <= cutoff(self.now, age),
                 "fresh or empty"
@@ -586,7 +566,7 @@ impl Cleaner {
             }
             let mut batch = BinaryHeap::<Candidate>::with_capacity(self.args.batch_size as usize);
             for mode in modes {
-                if matches!(mode, Mode::Builds | Mode::Incremental) {
+                if matches!(mode, Mode::Builds | Mode::Early) {
                     let index = usize::from(*mode == Mode::Builds);
                     self.prepare_inventory(*mode, index)?;
                     if let Some(items) = self.inventories[index].take() {
@@ -721,7 +701,7 @@ impl Cleaner {
                 Ok(true)
             })?;
             if !self.args.no_builds {
-                for mode in [Mode::ManualBuilds, Mode::Incremental] {
+                for mode in [Mode::ManualBuilds, Mode::ManualEarly] {
                     discovery.scan(mode, &mut |item| {
                         self.process(item, None, self.args.age, self.args.all_reproducible)?;
                         Ok(true)
@@ -787,40 +767,21 @@ impl Cleaner {
             self.projected = Some(initial);
             log("dry run: conservative projection excludes hard-linked files and preserved locks");
         }
-        let ages = self.ages.clone();
-        log(format_args!(
-            "stage 1: disposable/tool caches idle for at least {}",
-            duration(ages[0])
-        ));
-        self.stage(&[Mode::Caches], ages[0])?;
-        self.docker(ages[0])?;
-        log(format_args!(
-            "stage 2: Rust incremental sessions idle for at least {}",
-            duration(ages[0])
-        ));
-        self.stage(&[Mode::Incremental], ages[0])?;
-        for (index, age) in ages[1..].iter().enumerate() {
+        let stages = self.paths.stages.clone();
+        for (index, stage) in stages.iter().enumerate() {
             if !self.args.audit && self.free()? >= self.high {
                 break;
             }
             log(format_args!(
-                "stage {}: disposable/tool/compiler caches idle for at least {}",
-                index + 3,
-                duration(*age)
+                "stage {}: {} idle for at least {}",
+                index + 1,
+                stage.label,
+                duration(stage.age)
             ));
-            self.stage(&[Mode::Caches, Mode::Incremental], *age)?;
-            self.docker(*age)?;
-        }
-        for (index, age) in ages.iter().enumerate() {
-            if !self.args.audit && self.free()? >= self.high {
-                break;
+            self.stage(&stage.classes, stage.age)?;
+            if stage.classes.contains(&Mode::Caches) {
+                self.docker(stage.age)?;
             }
-            log(format_args!(
-                "stage {}: inactive build units idle for at least {}",
-                index + ages.len() + 2,
-                duration(*age)
-            ));
-            self.stage(&[Mode::Builds], *age)?;
         }
         self.skipped
             .report(self.device, &self.removed, &self.progress);
@@ -906,130 +867,4 @@ impl Locks {
         self.files.push(file);
         Ok(())
     }
-}
-fn rust_info(target: &Path) -> Result<()> {
-    let data: serde_json::Value =
-        serde_json::from_slice(&fs::read(&target.join(".rustc_info.json"), 1024 * 1024)?)?;
-    ensure!(
-        (data["rustc_fingerprint"].is_u64() || data["rustc_fingerprint"].is_i64())
-            && data["outputs"].is_object(),
-        "unrecognized Rust target"
-    );
-    Ok(())
-}
-fn profile(path: &Path, target: &Path, incremental: bool) -> Result<()> {
-    let depth = path.strip_prefix(target)?.components().count();
-    ensure!(
-        (1..=2).contains(&depth)
-            && fs::regular(&path.join(".cargo-lock"))
-            && ((fs::directory(&path.join("deps")) && fs::directory(&path.join(".fingerprint")))
-                || (incremental && discover::split_profile(path))),
-        "unrecognized Rust profile"
-    );
-    rust_info(target)
-}
-fn session_lock(path: &Path) -> Result<PathBuf> {
-    let name = path
-        .file_name()
-        .context("missing session name")?
-        .to_str()
-        .context("non-UTF8 session")?;
-    let prefix = name
-        .rsplit_once('-')
-        .context("invalid incremental session")?
-        .0;
-    ensure!(session_prefix(prefix), "invalid incremental session prefix");
-    Ok(path.parent().unwrap().join(format!("{prefix}.lock")))
-}
-fn lower_word(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-}
-fn session_prefix(text: &str) -> bool {
-    let mut parts = text.split('-');
-    parts.next() == Some("s")
-        && parts.next().is_some_and(lower_word)
-        && parts.next().is_some_and(lower_word)
-        && parts.next().is_none()
-}
-fn validate_session(path: &Path, target: &Path) -> Result<()> {
-    let krate = path.parent().context("missing crate")?;
-    let root = krate.parent().context("missing incremental root")?;
-    ensure!(
-        root.file_name().is_some_and(|n| n == "incremental"),
-        "invalid incremental path"
-    );
-    profile(root.parent().context("missing profile")?, target, true)?;
-    let name = krate
-        .file_name()
-        .context("missing crate name")?
-        .to_str()
-        .context("invalid crate name")?;
-    let (prefix, suffix) = name.rsplit_once('-').context("invalid crate hash")?;
-    ensure!(
-        !prefix.is_empty()
-            && prefix
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-            && lower_word(suffix),
-        "unrecognized incremental crate"
-    );
-    let name = path
-        .file_name()
-        .unwrap()
-        .to_str()
-        .context("invalid session name")?;
-    ensure!(
-        name.rsplit_once('-')
-            .is_some_and(|(_, tail)| lower_word(tail))
-            && fs::regular(&session_lock(path)?),
-        "unrecognized incremental session"
-    );
-    let working = name.ends_with("-working");
-    ensure!(
-        working || fs::regular(&path.join("dep-graph.bin")),
-        "missing dependency graph"
-    );
-    fs::for_children(path, |file| {
-        let name = file
-            .file_name()
-            .unwrap()
-            .to_str()
-            .context("invalid incremental file")?;
-        let known = matches!(
-            name,
-            "dep-graph.bin" | "query-cache.bin" | "work-products.bin" | "metadata.rmeta"
-        ) || name.strip_suffix(".o").is_some_and(lower_word)
-            || working && name == "dep-graph.part.bin";
-        ensure!(fs::regular(&file) && known, "unrecognized incremental file");
-        Ok(true)
-    })?;
-    Ok(())
-}
-fn validate_sessions(root: &Path, target: &Path) -> Result<()> {
-    fs::for_children(root, |krate| {
-        ensure!(
-            fs::directory(&krate),
-            "unrecognized incremental crate entry"
-        );
-        fs::for_children(&krate, |entry| {
-            if fs::directory(&entry) {
-                validate_session(&entry, target)?;
-            } else {
-                let name = entry
-                    .file_name()
-                    .unwrap()
-                    .to_str()
-                    .context("invalid session lock")?;
-                ensure!(
-                    fs::regular(&entry) && name.strip_suffix(".lock").is_some_and(session_prefix),
-                    "unrecognized incremental entry"
-                );
-            }
-            Ok(true)
-        })
-    })?;
-    Ok(())
 }

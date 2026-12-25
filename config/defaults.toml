@@ -3,6 +3,12 @@
 build_roots = ["~/code", "~/.scratch", "~/REPOS"]
 # Stages run from oldest to newest, ending at the minimum idle time.
 pressure_ages = ["7d", "3d", "1d", "6h", "1h"]
+pressure_stages = [
+  { classes = ["caches"], ages = "first", label = "disposable/tool caches" },
+  { classes = ["early"], ages = "first", label = "Rust incremental sessions" },
+  { classes = ["caches", "early"], ages = "rest", label = "disposable/tool/compiler caches" },
+  { classes = ["builds"], ages = "all", label = "inactive build units" },
+]
 
 # Top-level XDG cache directories reserved for package builds.
 # Set a helper to false to leave its entire directory alone.
@@ -43,6 +49,7 @@ external_prune = [".venv", "venv"]
 package_prune = ["pkg"]
 cache_barriers = [["pyvenv.cfg"], ["bin/"], ["package.json", "node_modules/"]]
 build_outputs = ["o", "gch", "a"]
+lock_names = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"]
 
 # Process names are matched against /proc/<pid>/comm. A trailing * matches a prefix.
 [processes]
@@ -198,6 +205,98 @@ members = '[0-9a-f]{32}'
 member_markers = ["metadata.bin", "results.bin", "transformed/"]
 allow_files = 'gc\.properties|[0-9a-f]{32}/(metadata\.bin|results\.bin|transformed/.+)'
 allow_dirs = '[0-9a-f]{32}(/transformed(/.+)?)?'
+
+# Each target has profiles directly below it or under a target triple.
+# In pressure mode clean sessions first. A split profile permits only build/.
+[layouts.cargo]
+manual_whole = true
+groups = ["*", "*/*"]
+check = "rust_target"
+
+[[layouts.cargo.units]]
+class = "early"
+label = "incremental"
+group = "rust_profile"
+select = "incremental/*/*"
+check = "rust_session"
+activity = ["project_compilers"]
+locks = [".cargo-lock"]
+optional_locks = [".cargo-build-lock", ".cargo-artifact-lock"]
+
+[[layouts.cargo.units]]
+class = "builds"
+label = "rust-profile"
+group = "rust_standard"
+select = "."
+check = "rust_complete"
+activity = ["project_build_tools"]
+locks = [".cargo-lock"]
+optional_locks = [".cargo-build-lock", ".cargo-artifact-lock"]
+
+[[layouts.cargo.units]]
+class = "builds"
+label = "cargo-build"
+group = "rust_split"
+unless = "rust_standard"
+select = "build"
+activity = ["project_build_tools"]
+locks = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"]
+
+[trees.rust_target]
+json = { file = ".rustc_info.json", fields = { rustc_fingerprint = "integer", outputs = "object" } }
+
+[trees.rust_profile]
+any_of = ["rust_standard", "rust_split", "rust_remaining"]
+
+[trees.rust_standard]
+markers = [".cargo-lock", "deps/", ".fingerprint/"]
+
+[trees.rust_split]
+markers = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"]
+children = { build = "rust_crates" }
+
+# Cleaning build/ can leave newer sessions behind.
+[trees.rust_remaining]
+absent = ["build"]
+markers = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock", "incremental/"]
+ancestor_text = { file = "CACHEDIR.TAG", levels = [1, 2], prefix = "Signature: 8a477f597d28d172789f06886806bc55", contains = "created by cargo" }
+
+[trees.rust_crates]
+directories = "rust_crate"
+nonempty = true
+
+[trees.rust_crate]
+directories = "rust_hash"
+nonempty = true
+
+[trees.rust_hash]
+name = '[0-9a-f]{16}'
+markers = ["fingerprint/", "out/"]
+allow_dirs = 'fingerprint|out|run'
+
+[trees.rust_complete]
+optional_children = { incremental = "rust_incremental" }
+
+[trees.rust_incremental]
+directories = "rust_sessions"
+
+[trees.rust_sessions]
+directories = "rust_session"
+allow_files = 's-[a-z0-9]+-[a-z0-9]+\.lock'
+
+[trees.rust_session]
+parent_name = '[\p{Alphabetic}\p{Number}_-]+-[a-z0-9]+'
+name = '(s-[a-z0-9]+-[a-z0-9]+)-[a-z0-9]+'
+sibling_lock = "{capture}.lock"
+any_of = ["rust_finished", "rust_working"]
+
+[trees.rust_finished]
+markers = ["dep-graph.bin"]
+allow_files = 'dep-graph\.bin|query-cache\.bin|work-products\.bin|metadata\.rmeta|[a-z0-9]+\.o'
+
+[trees.rust_working]
+name = '.*-working'
+allow_files = 'dep-graph(\.part)?\.bin|query-cache\.bin|work-products\.bin|metadata\.rmeta|[a-z0-9]+\.o'
 
 # Projects. at matches a directory basename under a build root.
 [rules.rust]

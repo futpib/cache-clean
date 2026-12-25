@@ -237,7 +237,7 @@ independently of the switch.
 Every rule retains a unit in direct use. Plain rules can specify additional
 checks in `activity` and replace them in pressure mode with `pressure_activity`.
 Any match blocks cleanup. The options are `project`, `parent`,
-`project_builders`, `project_build_tools`, `project_child_cwd` and
+`project_compilers`, `project_builders`, `project_build_tools`, `project_child_cwd` and
 `anchor_builders`. By default whole project directories check activity in
 the project, and individual generated outputs check builders in the project
 or anchor. The `compilers`, `build_tools` and `builders` process groups are
@@ -264,10 +264,93 @@ package outside the tree qualify. A conditional protection can allow those
 nested builds with `allow_group_builds = true`. Explicit protections still
 win. The shipped `pub_native` rule shows the complete selector.
 
-`layout = "cargo"` uses native validation for Cargo profiles, incremental
-sessions, fingerprints and lock files. The `scope = "package"` variant
-checks package source trees. The rule supplies the anchor and markers.
-Unsupported layouts preserve the candidate.
+### Cleaning nested build layouts
+
+A marked project directory can contain several independently disposable units.
+Set `select = "."` and name a `layout` on the project rule. The example below
+cleans completed tile directories in any named renderer profile. It checks the
+metadata at the root, the marker on the profile, and every file in the tile.
+
+```toml
+[rules.renderer]
+at = "render"
+markers = ["meta"]
+select = "."
+layout = "graphics"
+
+[layouts.graphics]
+groups = ["profiles/*"]
+check = "render_root"
+
+[[layouts.graphics.units]]
+class = "early"
+label = "tiles"
+group = "version"
+select = "tiles/*"
+check = "tile"
+activity = ["project_builders"]
+locks = ["shared.lock"]
+optional_locks = ["writer.lock"]
+
+[trees.render_root]
+json = { file = "meta", fields = { format = "integer", config = "object" } }
+
+[trees.version]
+markers = ["version2"]
+
+[trees.tile]
+name = '([a-z]+)-[0-9]+'
+sibling_lock = "owner-{capture}.lock"
+markers = ["done"]
+allow_files = 'done|[0-9]+\.png'
+```
+
+For `render/profiles/v2/tiles/blue-1` the required locks are
+`profiles/v2/shared.lock` and `profiles/v2/tiles/owner-blue.lock` under
+`render`. If `profiles/v2/writer.lock` exists it must also be acquired.
+Each lock must be a user-owned regular file. The cleaner holds the locks
+through deletion and preserves them. Use `lock_names` under `[discovery]`
+to protect extra basenames across rules. Files ending in `.lock` or `.lck`
+already receive that protection.
+
+- `groups` lists selectors relative to the anchor. A unit applies when
+  its `group` tree matches and its optional `unless` tree does not. Its
+  `select` is relative to the group. Here `.` selects the entire group.
+  `check` on the layout validates the anchor, while `check` on the unit
+  validates the selected directory. These checks run before deletion.
+- `name` and `parent_name` are full regular expression matches. A tree's
+  `sibling_lock` needs one capture in `name` and a basename template.
+  `markers` lists required paths and `absent` forbids paths. `any_of`
+  requires one of the named trees to match in addition to the other checks.
+- `children` and `optional_children` map individual directory names to
+  trees. `directories` applies a tree to every direct subdirectory.
+  `allow_dirs` and `allow_files` match direct entry names. Setting any of
+  these last three fields rejects all unlisted entries, including symlinks.
+  Set `nonempty = true` to require an entry. Tree references are bounded
+  to 12 levels and 256 checks per definition. Cycles fail before cleanup.
+- `json` checks top-level field types in a file of at most 1 MiB. Supported
+  types are `integer`, `number`, `boolean`, `string`, `object` and `array`.
+  `ancestor_text` checks a small file at one of the given ancestor levels
+  for both a literal prefix and a substring. Level 1 is the parent.
+- Manual runs visit build units followed by early units. An explicit
+  `manual_whole = true` on the layout lets the project rule select the
+  whole anchor using its markers in the first pass, bypassing nested checks.
+  Package source trees always use individual units.
+
+The shipped `[layouts.cargo]` uses these fields for standard profiles,
+per-crate output trees and incremental sessions. The `rust` and
+`package_rust` presets share that definition.
+
+### Ordering pressure cleanup
+
+`pressure_stages` is an ordered list at the top of the file. Each stage has
+a progress `label`, a list of `classes` and an `ages` range. Use `first`,
+`rest` or `all` to select entries from `pressure_ages`. Each class must
+visit every age exactly once, oldest first. Classes in the same stage
+share the least-recently-used ordering. The `caches` class includes the
+Docker pressure check when enabled. Layout units may choose `early` or
+`builds`. Other build outputs use `builds`. The shipped schedule tries
+incremental sessions before whole profiles.
 
 The default rules also cover validated Dart analyzer buckets, Turbopack
 compiler caches beside Next.js manifests, Yarn dependencies with a lockfile,

@@ -4,7 +4,7 @@ use crate::{
     guard,
     model::{Candidate, Kind, Progress},
     policy::Policies,
-    rules::{self, Layout, Scope},
+    rules::{self, Scope},
 };
 use anyhow::Result;
 use std::{
@@ -13,13 +13,18 @@ use std::{
     rc::Rc,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     Caches,
-    Incremental,
+    Early,
     Builds,
+    #[serde(skip)]
     Inventory,
+    #[serde(skip)]
     ManualBuilds,
+    #[serde(skip)]
+    ManualEarly,
 }
 pub struct Discover {
     pub paths: Paths,
@@ -185,15 +190,18 @@ impl Discover {
             return Ok(());
         }
         let device = std::fs::metadata(root)?.dev();
-        let mut incremental_only: Option<PathBuf> = None;
+        let manual = matches!(mode, Mode::ManualBuilds | Mode::ManualEarly);
+        let mode = if mode == Mode::ManualEarly {
+            Mode::Early
+        } else {
+            mode
+        };
+        let mut early_only: Option<PathBuf> = None;
         self.leaves.walk(root, device, &mut |path, meta| {
-            let mut mode = if incremental_only
-                .as_ref()
-                .is_some_and(|p| path.starts_with(p))
-            {
-                Mode::Incremental
+            let mut mode = if early_only.as_ref().is_some_and(|p| path.starts_with(p)) {
+                Mode::Early
             } else {
-                incremental_only = None;
+                early_only = None;
                 mode
             };
             self.progress.check("scan builds", path);
@@ -219,10 +227,10 @@ impl Discover {
                 crate::policy::Decision::default()
             };
             if !external
-                && !matches!(mode, Mode::Incremental)
+                && !matches!(mode, Mode::Early)
                 && path != root
                 && (decision.state == Some(true) || decision.duplicate.is_some())
-                && !fs::lock_name(path)
+                && !fs::lock_name(path, &self.paths.rules.discovery.lock_names)
                 && (meta.is_dir() || meta.is_file())
             {
                 if !emit(Candidate::new(
@@ -237,35 +245,36 @@ impl Discover {
                         return Ok(Visit::Prune);
                     }
                     // A declared directory replaces its build descendants,
-                    // but its incremental sessions still have an earlier stage.
-                    incremental_only = Some(path.into());
-                    mode = Mode::Incremental;
+                    // but nested units can still belong to an earlier stage.
+                    early_only = Some(path.into());
+                    mode = Mode::Early;
                 }
             }
             if !meta.is_dir() {
                 return Ok(Visit::Prune);
             }
-            let descend = if mode != Mode::Incremental
-                && (decision.files || fs::exists(&path.join(fs::POLICY)))
-            {
-                Visit::Descend
-            } else {
-                Visit::Directories
-            };
+            let descend =
+                if mode != Mode::Early && (decision.files || fs::exists(&path.join(fs::POLICY))) {
+                    Visit::Descend
+                } else {
+                    Visit::Directories
+                };
             let parent = path.parent().unwrap_or(path);
             let mut whole: Option<(u8, Candidate)> = None;
             let mut prune = false;
             for rule in self.paths.rules.projects(&name) {
                 let spec = &rule.spec;
-                if (spec.manual_only && mode != Mode::ManualBuilds)
-                    || (spec.pressure_only && mode == Mode::ManualBuilds)
+                if (spec.manual_only && !manual)
+                    || (spec.pressure_only && manual)
                     || (external && spec.scope == Scope::Project)
                     || (spec.scope == Scope::Package && !package)
                     || !rule.matches(path)
                 {
                     continue;
                 }
-                if spec.layout == Layout::Cargo && (package || mode != Mode::ManualBuilds) {
+                if let Some(layout) = &rule.layout
+                    && !(layout.manual_whole && !package && mode == Mode::ManualBuilds)
+                {
                     let project = if package {
                         let Some(owner) = parent
                             .ancestors()
@@ -283,7 +292,10 @@ impl Discover {
                     } else {
                         guard::project(parent, &self.paths.home)
                     };
-                    if !cargo_profiles(path, &project, mode, &mut |mut item| {
+                    if !layout.visit(path, mode, &mut |index, output| {
+                        let mut item =
+                            Candidate::new(Kind::BuildUnit(index), output, project.clone());
+                        item.target = Some(path.into());
                         item.rule = Some(rule.clone());
                         emit(item)
                     })? {
@@ -342,9 +354,9 @@ impl Discover {
                         item.target = owner.map(Path::to_owned);
                         whole = Some((spec.priority, item));
                     }
-                } else if mode != Mode::Incremental {
+                } else if mode != Mode::Early {
                     let more = if rule.manifest() {
-                        rule.outputs(path, &project, emit)?
+                        rule.outputs(path, &project, &self.paths.rules.discovery.lock_names, emit)?
                     } else {
                         rule.visit(path, &mut |output| {
                             let Some(locks) = rule.locks(&output) else {
@@ -363,7 +375,7 @@ impl Discover {
                 }
             }
             if let Some((_, item)) = whole {
-                if mode != Mode::Incremental && !emit(item)? {
+                if mode != Mode::Early && !emit(item)? {
                     return Ok(Visit::Stop);
                 }
                 prune = true;
@@ -385,128 +397,4 @@ impl Discover {
         })?;
         Ok(())
     }
-}
-pub fn dirs(path: &Path, mut f: impl FnMut(PathBuf) -> Result<bool>) -> Result<bool> {
-    fs::for_children(path, |p| if fs::directory(&p) { f(p) } else { Ok(true) })
-}
-pub fn split_profile(profile: &Path) -> bool {
-    if fs::exists(&profile.join("build")) {
-        return cargo_build(profile);
-    }
-    // Completed build cleanup may leave newer incremental sessions behind.
-    fs::CARGO_LOCKS
-        .iter()
-        .all(|n| fs::regular(&profile.join(n)))
-        && fs::directory(&profile.join("incremental"))
-        && profile.ancestors().skip(1).take(2).any(|p| {
-            fs::text(&p.join("CACHEDIR.TAG"), 4096).is_ok_and(|text| {
-                text.starts_with("Signature: 8a477f597d28d172789f06886806bc55")
-                    && text.contains("created by cargo")
-            })
-        })
-}
-
-// Cargo's per-crate layout puts both the fingerprint and output beneath
-// build/<crate>/<hash>. Only claim the validated build tree, never siblings.
-pub fn cargo_build(profile: &Path) -> bool {
-    let build = profile.join("build");
-    if !fs::directory(&build)
-        || !fs::CARGO_LOCKS
-            .iter()
-            .all(|n| fs::regular(&profile.join(n)))
-    {
-        return false;
-    }
-    let mut found = false;
-    fs::for_children(&build, |krate| {
-        if !fs::directory(&krate) {
-            return Ok(false);
-        }
-        let mut populated = false;
-        let valid = fs::for_children(&krate, |hash| {
-            let name = hash.file_name().unwrap_or_default().to_string_lossy();
-            populated = true;
-            Ok(name.len() == 16
-                && hex(&name)
-                && fs::directory(&hash)
-                && fs::directory(&hash.join("fingerprint"))
-                && fs::directory(&hash.join("out"))
-                && fs::for_children(&hash, |entry| {
-                    Ok(fs::directory(&entry)
-                        && matches!(
-                            entry.file_name().and_then(|n| n.to_str()),
-                            Some("fingerprint" | "out" | "run")
-                        ))
-                })?)
-        })?;
-        found = true;
-        Ok(valid && populated)
-    })
-    .unwrap_or(false)
-        && found
-}
-fn cargo_profiles(
-    target: &Path,
-    project: &Path,
-    mode: Mode,
-    emit: &mut impl FnMut(Candidate) -> Result<bool>,
-) -> Result<bool> {
-    fn profile(
-        path: &Path,
-        target: &Path,
-        project: &Path,
-        mode: Mode,
-        emit: &mut impl FnMut(Candidate) -> Result<bool>,
-    ) -> Result<bool> {
-        if !fs::regular(&path.join(".cargo-lock")) {
-            return Ok(true);
-        }
-        let standard =
-            fs::directory(&path.join("deps")) && fs::directory(&path.join(".fingerprint"));
-        if !standard && !split_profile(path) {
-            return Ok(true);
-        }
-        if matches!(mode, Mode::Incremental | Mode::Inventory) {
-            let root = path.join("incremental");
-            if fs::directory(&root)
-                && !dirs(&root, |krate| {
-                    dirs(&krate, |session| {
-                        let mut item = Candidate::new(Kind::Incremental, session, project.into());
-                        item.target = Some(target.into());
-                        emit(item)
-                    })
-                })?
-            {
-                return Ok(false);
-            }
-        }
-        if mode == Mode::Incremental {
-            Ok(true)
-        } else {
-            if !standard && !fs::directory(&path.join("build")) {
-                return Ok(true);
-            }
-            let mut item = if standard {
-                Candidate::new(Kind::Profile, path.into(), project.into())
-            } else {
-                Candidate::new(Kind::CargoBuild, path.join("build"), project.into())
-            };
-            item.target = Some(target.into());
-            emit(item)
-        }
-    }
-    dirs(target, |child| {
-        if !profile(&child, target, project, mode, emit)? {
-            return Ok(false);
-        }
-        dirs(&child, |nested| {
-            profile(&nested, target, project, mode, emit)
-        })
-    })
-}
-fn hex(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

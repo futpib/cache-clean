@@ -1,3 +1,4 @@
+pub mod layout;
 pub mod record;
 
 use crate::{
@@ -25,6 +26,7 @@ pub struct Discovery {
     pub external_prune: Vec<String>,
     pub cache_barriers: Vec<Vec<String>>,
     pub build_outputs: Vec<String>,
+    pub lock_names: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,14 +150,6 @@ pub fn named(names: &[String], command: &str) -> bool {
 
 #[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Layout {
-    #[default]
-    Plain,
-    Cargo,
-}
-
-#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
 pub enum Scope {
     #[default]
     Project,
@@ -168,6 +162,7 @@ pub enum Scope {
 pub enum Activity {
     Project,
     Parent,
+    ProjectCompilers,
     ProjectBuilders,
     ProjectBuildTools,
     ProjectChildCwd,
@@ -185,7 +180,7 @@ enum Unit {
 #[derive(Deserialize, Debug, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Spec {
-    pub layout: Layout,
+    layout: Option<String>,
     record: Option<String>,
     pub scope: Scope,
     pub label: Option<String>,
@@ -232,6 +227,7 @@ pub struct Spec {
 pub struct Rule {
     pub id: String,
     pub spec: Spec,
+    pub layout: Option<Arc<layout::Layout>>,
     pub record: Option<Arc<record::BuildRecord>>,
     pub root: Option<PathBuf>,
     pub locks: Vec<PathBuf>,
@@ -256,6 +252,41 @@ fn relative(s: &str) -> bool {
         && !s.contains('\0')
         && s.split('/')
             .all(|p| !matches!(p, "" | "." | ".." | ".git" | ".cache-clean"))
+}
+fn selector(s: &str) -> bool {
+    relative(s)
+        && s.split('/').count() <= 8
+        && s.split('/').all(|part| part == "*" || !part.contains('*'))
+}
+fn walk_selector(
+    dir: &Path,
+    tail: &str,
+    emit: &mut impl FnMut(PathBuf) -> Result<bool>,
+) -> Result<bool> {
+    if tail == "." {
+        return emit(dir.into());
+    }
+    let (name, rest) = tail.split_once('/').unwrap_or((tail, ""));
+    let mut step = |path: PathBuf| {
+        if path
+            .file_name()
+            .is_some_and(|n| n == ".git" || n == fs::POLICY)
+        {
+            return Ok(true);
+        }
+        if rest.is_empty() {
+            return emit(path);
+        }
+        if fs::directory(&path) && !fs::exists(&path.join(".git")) {
+            return walk_selector(&path, rest, emit);
+        }
+        Ok(true)
+    };
+    if name == "*" {
+        fs::for_children(dir, step)
+    } else {
+        step(dir.join(name))
+    }
 }
 fn marker(root: &Path, name: &str) -> bool {
     if let Some(dir) = name.strip_suffix('/') {
@@ -315,8 +346,17 @@ impl Rules {
         entries: BTreeMap<String, toml::Value>,
         presets: BTreeMap<String, toml::Table>,
         records: record::Records,
+        layouts: layout::Layouts,
         expand: &impl Fn(&str) -> Result<PathBuf>,
     ) -> Result<Self> {
+        ensure!(
+            discovery.lock_names.len() <= 128
+                && discovery
+                    .lock_names
+                    .iter()
+                    .all(|n| relative(n) && !n.contains('/')),
+            "invalid lock names"
+        );
         ensure!(entries.len() <= 128, "at most 128 discovery rules");
         ensure!(
             relative(&discovery.package_marker) && relative(&discovery.package_sources),
@@ -347,7 +387,7 @@ impl Rules {
                 continue;
             }
             ensure!(valid_name(&id), "invalid rule name");
-            let rule = Rule::load(&id, value, &presets, &records, expand)
+            let rule = Rule::load(&id, value, &presets, &records, &layouts, expand)
                 .with_context(|| format!("rules.{id}"))?;
             for guard in rule.spec.tools.iter().chain(&rule.spec.block_tools) {
                 ensure!(
@@ -393,6 +433,7 @@ impl Rule {
         value: toml::Value,
         presets: &BTreeMap<String, toml::Table>,
         records: &record::Records,
+        layouts: &layout::Layouts,
         expand: &impl Fn(&str) -> Result<PathBuf>,
     ) -> Result<Self> {
         let mut fields = value
@@ -411,6 +452,16 @@ impl Rule {
         };
         merged.extend(fields);
         let spec: Spec = toml::Value::Table(merged).try_into()?;
+        let layout = spec
+            .layout
+            .as_ref()
+            .map(|name| {
+                layouts
+                    .get(name)
+                    .cloned()
+                    .with_context(|| format!("unknown layout {name}"))
+            })
+            .transpose()?;
         let record = spec
             .record
             .as_ref()
@@ -432,7 +483,7 @@ impl Rule {
             .flatten()
         {
             ensure!(
-                !list.is_empty() && spec.layout == Layout::Plain && record.is_none(),
+                !list.is_empty() && layout.is_none() && record.is_none(),
                 "activity requires a nonempty list on a plain rule"
             );
         }
@@ -479,17 +530,15 @@ impl Rule {
         ensure!(
             match spec.scope {
                 Scope::Project => true,
-                Scope::Package => whole && spec.layout == Layout::Cargo,
+                Scope::Package => whole && layout.is_some(),
                 Scope::Extended => whole && record.is_some(),
             },
             "incompatible discovery scope"
         );
         let grouped = root.is_some() && record.is_some();
         ensure!(
-            match spec.layout {
-                Layout::Cargo => whole && record.is_none(),
-                Layout::Plain => record.is_none() || whole || grouped || spec.manifest.is_some(),
-            },
+            (layout.is_none() || whole && record.is_none())
+                && (record.is_none() || whole || grouped || spec.manifest.is_some()),
             "incompatible layout and selector"
         );
         ensure!(
@@ -510,12 +559,7 @@ impl Rule {
             );
         }
         if selected {
-            ensure!(
-                relative(&spec.select)
-                    && spec.select.split('/').count() <= 8
-                    && spec.select.split('/').all(|s| s == "*" || !s.contains('*')),
-                "invalid relative selector"
-            );
+            ensure!(selector(&spec.select), "invalid relative selector");
         }
         for name in spec
             .parent
@@ -595,6 +639,7 @@ impl Rule {
             .collect::<Result<_>>()?;
         Ok(Self {
             id: id.into(),
+            layout,
             record,
             root,
             locks,
@@ -667,43 +712,17 @@ impl Rule {
         base: &Path,
         emit: &mut impl FnMut(PathBuf) -> Result<bool>,
     ) -> Result<bool> {
-        fn descend(
-            rule: &Rule,
-            base: &Path,
-            dir: &Path,
-            tail: &str,
-            emit: &mut impl FnMut(PathBuf) -> Result<bool>,
-        ) -> Result<bool> {
-            let (name, rest) = tail.split_once('/').unwrap_or((tail, ""));
-            let mut step = |path: PathBuf| {
-                if path
-                    .file_name()
-                    .is_some_and(|n| n == ".git" || n == fs::POLICY)
-                {
-                    return Ok(true);
-                }
-                if rest.is_empty() {
-                    if rule.selected(base, &path)
-                        && (rule.spec.member_files.is_none()
-                            || rule.valid_members(&path).unwrap_or(false))
-                    {
-                        return emit(path);
-                    }
-                } else if fs::directory(&path) && !fs::exists(&path.join(".git")) {
-                    return descend(rule, base, &path, rest, emit);
-                }
-                Ok(true)
-            };
-            if name == "*" {
-                fs::for_children(dir, step)
-            } else {
-                step(dir.join(name))
-            }
-        }
         if !self.matches(base) || !self.locks.iter().all(|p| fs::regular(p)) {
             return Ok(true);
         }
-        descend(self, base, base, &self.spec.select, emit)
+        walk_selector(base, &self.spec.select, &mut |path| {
+            if self.selected(base, &path)
+                && (self.spec.member_files.is_none() || self.valid_members(&path).unwrap_or(false))
+            {
+                return emit(path);
+            }
+            Ok(true)
+        })
     }
     pub fn allows(&self, unit: &Path, path: &Path, meta: &std::fs::Metadata) -> bool {
         let Some(files) = &self.allowed_files else {
@@ -842,6 +861,7 @@ impl Rule {
         self: &Arc<Self>,
         base: &Path,
         project: &Path,
+        lock_names: &[String],
         emit: &mut impl FnMut(Candidate) -> Result<bool>,
     ) -> Result<bool> {
         let file = fs::open(
@@ -874,7 +894,10 @@ impl Rule {
                 && relative(m.as_str())
             {
                 let path = base.join(m.as_str());
-                if fs::regular(&path) && !fs::lock_name(&path) && self.same_tree(base, &path) {
+                if fs::regular(&path)
+                    && !fs::lock_name(&path, lock_names)
+                    && self.same_tree(base, &path)
+                {
                     let mut item = Candidate::new(Kind::Generated, path, project.into());
                     item.target = Some(base.into());
                     item.rule = Some(self.clone());
@@ -914,6 +937,7 @@ mod tests {
             config["rules"]["cmake_archives"].clone(),
             &config["presets"].clone().try_into()?,
             &record::load(config["records"].clone().try_into()?)?,
+            &layout::Layouts::new(),
             &|_| unreachable!(),
         )?);
         let build = root.join("build");
@@ -936,7 +960,7 @@ mod tests {
         let content = "# CMAKE generated file: DO NOT EDIT!\nbuild libdemo.a: C_STATIC_LIBRARY_LINKER__demo foo.o\n";
         std::fs::write(&manifest, content)?;
         let mut selected = None;
-        rule.outputs(&build, root, &mut |item| {
+        rule.outputs(&build, root, &[], &mut |item| {
             selected = Some(item);
             Ok(true)
         })?;

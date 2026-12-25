@@ -292,7 +292,9 @@ impl Processes {
                     return true;
                 }
             }
-            let activity = if pressure {
+            let activity = if let Some(unit) = item.unit() {
+                Some(&unit.activity)
+            } else if pressure {
                 rule.spec
                     .pressure_activity
                     .as_ref()
@@ -304,6 +306,7 @@ impl Processes {
                 return checks.iter().any(|check| match check {
                     Activity::Project => self.active.contains(&item.project),
                     Activity::Parent => item.path.parent().is_some_and(|p| self.active.contains(p)),
+                    Activity::ProjectCompilers => self.compilers.contains(&item.project),
                     Activity::ProjectBuilders => self.builders.contains(&item.project),
                     Activity::ProjectBuildTools => self.build_tools.contains(&item.project),
                     Activity::ProjectChildCwd => self.child_cwds.contains(&item.project),
@@ -315,8 +318,6 @@ impl Processes {
             }
         }
         match item.kind {
-            Kind::Incremental => self.compilers.contains(&item.project),
-            Kind::Profile | Kind::CargoBuild => self.build_tools.contains(&item.project),
             Kind::Declared
                 if item.path.extension().is_some_and(|ext| {
                     rules
