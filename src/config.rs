@@ -1,4 +1,5 @@
 use crate::{
+    actions::Actions,
     cli::{Args, duration},
     discover::Mode,
     fs,
@@ -26,6 +27,7 @@ struct Config {
     pressure_stages: Vec<StageSpec>,
     layouts: BTreeMap<String, layout::Layout>,
     trees: BTreeMap<String, layout::Tree>,
+    actions: toml::Table,
     tools: BTreeMap<String, bool>,
     tool_guards: BTreeMap<String, ToolGuard>,
     records: BTreeMap<String, record::BuildRecord>,
@@ -122,6 +124,7 @@ enum Protection {
 pub struct Paths {
     pub home: PathBuf,
     pub stages: std::sync::Arc<[Stage]>,
+    pub actions: std::sync::Arc<Actions>,
     pub cache: PathBuf,
     pub roots: Vec<PathBuf>,
     pub packages: Vec<PathBuf>,
@@ -153,6 +156,25 @@ fn parse(overrides: Option<&str>) -> Result<Config> {
     let mut settings: toml::Table = toml::from_str(DEFAULTS)?;
     if let Some(text) = overrides {
         for (key, value) in toml::from_str::<toml::Table>(text)? {
+            // An override can remove an action or repeat the printed defaults.
+            // Never dispatch commands or elevated paths supplied by --config.
+            if key == "actions" {
+                let defaults = settings["actions"].as_table_mut().unwrap();
+                for (id, entry) in value.as_table().context("expected an actions table")? {
+                    let existing = defaults
+                        .get(id)
+                        .with_context(|| format!("unknown action {id}"))?;
+                    if entry.as_bool() == Some(false) {
+                        defaults.remove(id);
+                    } else {
+                        ensure!(
+                            entry == existing,
+                            "actions.{id} can only be disabled in ordinary configuration"
+                        );
+                    }
+                }
+                continue;
+            }
             if let (Some(toml::Value::Table(table)), toml::Value::Table(entries)) =
                 (settings.get_mut(&key), &value)
             {
@@ -292,6 +314,13 @@ impl Paths {
             "at most 128 entries per path list"
         );
         let mut protected = vec![fs::absolute(file)?];
+        let actions = std::sync::Arc::new(Actions::load(
+            settings.actions,
+            args.trusted_actions.as_deref(),
+        )?);
+        if let Some(file) = &args.trusted_actions {
+            protected.push(fs::absolute(file)?);
+        }
         let mut group_roots = Vec::new();
         for (key, rule) in settings.protect {
             let group_protection = matches!(
@@ -355,6 +384,7 @@ impl Paths {
             Self {
                 home,
                 stages,
+                actions,
                 cache,
                 roots,
                 packages,

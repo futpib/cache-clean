@@ -395,3 +395,86 @@ select = "turbopack/*"
 pattern = 'turbopack/v[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}'
 require = ["CURRENT", "LOG"]
 allow_files = 'CURRENT|LOG|[0-9a-f]{8}\.(sst|meta|del)'
+
+# External actions run in order. Ordinary overrides can disable a complete
+# action. Only the embedded definitions may request privileged operations.
+[actions.packages]
+order = 10
+label = "package-cache"
+unless = ["no_system"]
+files = { privileged = true, root = "/var/cache/pacman/pkg", batch = 100, ignore_age_if = "all_reproducible" }
+
+[actions.journals]
+order = 20
+label = "archived journals"
+when = ["include_journals"]
+unless = ["no_system"]
+program = "/usr/bin/journalctl"
+steps = [
+  { args = ["--vacuum-time={age}s"], privileged = true, preview = "would vacuum archived journals older than {duration}" },
+  { args = ["--disk-usage"], run = "preview" },
+]
+
+[actions.docker]
+selector = "docker_only"
+order = 30
+label = "Docker"
+unless = ["no_docker"]
+program = "docker"
+probes = [{ args = ["info"] }]
+steps = [
+  { args = ["container", "prune", "--force", "--filter", "until={age}s"], when = ["include_stopped_containers"], unless = ["all_reproducible"], preview = "would prune Docker container entries older than {duration}" },
+  { args = ["container", "prune", "--force"], when = ["include_stopped_containers", "all_reproducible"] },
+  { args = ["builder", "prune", "--force", "--filter", "until={age}s"], unless = ["all_reproducible"], preview = "would prune Docker builder entries older than {duration}" },
+  { args = ["builder", "prune", "--force", "--all"], when = ["all_reproducible"] },
+  { args = ["image", "prune", "--force", "--filter", "until={age}s"], unless = ["all_reproducible"], preview = "would prune Docker image entries older than {duration}" },
+  { args = ["image", "prune", "--force", "--all"], when = ["all_reproducible"] },
+  { args = ["network", "prune", "--force", "--filter", "until={age}s"], preview = "would prune Docker network entries older than {duration}" },
+  { args = ["system", "df"], run = "always" },
+]
+
+# Pressure runs only target the local builder on the monitored filesystem.
+[actions.docker_pressure]
+order = 40
+label = "Docker build cache"
+after = "caches"
+unless = ["no_docker"]
+program = "docker"
+best_effort = true
+steps = [
+  { args = ["builder", "prune", "--force", "--filter", "until={age}s", "--min-free-space", "{high}"], preview = "would request native Docker build-cache LRU collection up to the free-space target" },
+]
+
+[[actions.docker_pressure.probes]]
+args = ["context", "inspect", "--format", "{{json .Endpoints.docker.Host}}"]
+format = "json"
+checks = [
+  { test = { prefix = "unix://" }, failure = "endpoint is not a local socket" },
+  { test = { matches_nonempty_env = "DOCKER_HOST" }, failure = "DOCKER_HOST differs from the inspected endpoint" },
+]
+
+[[actions.docker_pressure.probes]]
+args = ["info", "--format", "{{json .}}"]
+format = "json"
+checks = [
+  { path = "/DockerRootDir", test = "same_device", failure = "Docker data directory is outside the monitored filesystem or unavailable" },
+  { path = "/ClientInfo/Context", test = { bind = "context" }, failure = "missing Docker client context" },
+]
+
+[[actions.docker_pressure.probes]]
+args = ["buildx", "ls", "--format", "{{json .}}"]
+format = "json_lines"
+select_true = "/Current"
+limit = 4194304
+checks = [
+  { path = "/Driver", test = { equals = "docker" }, failure = "builder does not use the Docker driver" },
+  { path = "/Nodes", test = { length = 1 }, failure = "expected a single builder node" },
+  { path = "/Nodes/0/Endpoint", test = { matches = "context" }, failure = "builder endpoint differs from the client context" },
+  { path = "/Name", test = { matches_env = "BUILDX_BUILDER" }, failure = "builder name is missing or differs from BUILDX_BUILDER" },
+]
+
+[[actions.docker_pressure.probes]]
+args = ["builder", "prune", "--help"]
+format = "text"
+limit = 65536
+checks = [{ test = { word = "--min-free-space" }, failure = "builder lacks --min-free-space" }]

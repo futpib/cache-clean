@@ -361,6 +361,72 @@ per-entry locks. The `[discovery]` and `[processes]` tables hold traversal
 boundaries, package layout and process-name lists. Overriding a list
 replaces the whole list.
 
+### External actions
+
+The shipped `[actions]` tables define manual package-cache cleanup, optional
+journal vacuuming, manual Docker cleanup and Docker pressure recovery. Each
+can be disabled independently in your normal configuration. For example,
+to keep the manual Docker commands and skip package cleanup and automatic
+builder pruning, use
+
+```toml
+[actions]
+packages = false
+docker_pressure = false
+```
+
+Ordinary configuration accepts disabled actions and unchanged copies of the
+embedded definitions. Only the embedded rules can request elevation, select
+a system cache directory or respond to `--docker-only`. The package rule
+checks ownership and permissions on every directory in the path, considers
+only regular files directly under its root and rechecks identity and age
+before each batch. Project `.cache-clean` files only select filesystem paths.
+
+To add a helper, pass `--trusted-actions /absolute/path/to/actions.toml`.
+**Treat this file as executable code.** Probes and reporting steps can run
+even in a dry run. Use a separate regular file owned by your non-root user,
+with no symlinks in the path and no group or other write access. The file
+is limited to 64 KiB. Helpers require absolute program paths and run as you
+with Linux `no_new_privs`. They retain access to your files and services.
+For example, a tool with a JSON status command could use
+
+```toml
+[actions.compiler]
+order = 50
+label = "Compiler cache"
+program = "/usr/local/bin/compiler-cache"
+probes = [
+  { args = ["status", "--json"], format = "json", checks = [{ path = "/state", test = { equals = "idle" } }] },
+]
+steps = [
+  { args = ["prune", "--older-than={age}s"], preview = "would prune compiler entries older than {duration}" },
+]
+```
+
+- Manual actions run in ascending `order`. Set `after = "caches"`, `"early"`
+  or `"builds"` for a pressure action that runs after each matching stage
+  while below the high watermark. `--audit` skips all external actions.
+- `when` requires all listed CLI switches. `unless` skips the action or step
+  if any listed switch is set. Use names such as `all_reproducible` and
+  `include_stopped_containers`.
+- The engine passes each argument directly to the program. It expands
+  `{age}` to seconds, `{duration}` to a readable duration and `{high}` to
+  the target free bytes. Steps default to `run = "apply"`. Use `preview`
+  for a dry-run message, `run = "preview"` for a dry-run reporting command
+  or `run = "always"` for a report in both modes.
+- Probes require successful exit. Formats `text`, `json` and `json_lines`
+  also require checks. Use JSON pointers for fields. For JSON Lines,
+  `select_true` must select a single distinct record. Predicates include
+  `prefix`, `word`, `equals`, array `length` and `same_device`. Use `bind` and
+  `matches` to compare fields across probes. `matches_env` checks a set
+  variable and `matches_nonempty_env` also allows an empty override.
+  Probe output can only inform comparisons. Give a check a `failure` message
+  to explain why the action was skipped.
+- A failed, oversized or timed-out probe skips the action. The default
+  limits are 15 seconds and 1 MiB. The maximum `timeout` is 30 seconds.
+  JSON Lines permits a `limit` up to 4 MiB with 256 KiB per record. A
+  failed step stops cleanup unless the action sets `best_effort = true`.
+
 ## Behavior carried over
 
 - Seven-day dry run by default, `--apply`, configurable age, verbose progress,
@@ -449,7 +515,7 @@ The runtime needs no temporary Git repository, disk-backed index, sort spill,
 cache database or lock-file creation. A Linux abstract Unix socket provides
 single-run exclusion. Retry-state persistence is best effort: ENOSPC, inode
 exhaustion and read-only state paths cannot block cleanup. Log-write failures
-also cannot block cleanup. Directory traversal and generated-file reads use
+also cannot block cleanup. User-cache traversal and generated-file reads use
 `O_NOATIME`; deletion uses directory descriptors and `unlinkat` without following
 symlinks.
 

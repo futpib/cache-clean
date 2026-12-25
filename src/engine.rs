@@ -1,8 +1,8 @@
 use crate::{
+    actions::Run,
     cli::{Args, watermark},
     config::Paths,
     discover::{Discover, Mode},
-    external,
     fs::{self, Visit},
     guard::{self, Bloom, Git, Processes},
     model::{Candidate, Kind, Progress, Usage, duration, human, log, now},
@@ -675,8 +675,8 @@ impl Cleaner {
         }
     }
     fn run(&mut self) -> Result<i32> {
-        if self.args.docker_only {
-            external::docker_age(&self.args)?;
+        if self.args.action_selector().is_some() {
+            self.run_actions(&[], self.args.age)?;
             return Ok(0);
         }
         if !self.args.pressure {
@@ -708,19 +708,7 @@ impl Cleaner {
                     })?;
                 }
             }
-            if !self.args.no_system {
-                let (count, bytes) = external::system(
-                    &self.args,
-                    &self.progress,
-                    self.now
-                        .saturating_sub(i64::try_from(self.args.age).unwrap_or(i64::MAX)),
-                )?;
-                self.cache_count += count;
-                self.cache_bytes = self.cache_bytes.saturating_add(bytes);
-            }
-            if !self.args.no_docker {
-                external::docker_age(&self.args)?;
-            }
+            self.run_actions(&[], self.args.age)?;
             log(format_args!(
                 "{} {} cache file/unit(s) ({}) and {} build unit(s) ({}), {} total",
                 if self.args.apply {
@@ -779,8 +767,8 @@ impl Cleaner {
                 duration(stage.age)
             ));
             self.stage(&stage.classes, stage.age)?;
-            if stage.classes.contains(&Mode::Caches) {
-                self.docker(stage.age)?;
+            if !self.args.audit && self.free()? < self.high {
+                self.run_actions(&stage.classes, stage.age)?;
             }
         }
         self.skipped
@@ -827,10 +815,22 @@ impl Cleaner {
             Ok(0)
         }
     }
-    fn docker(&self, age: u64) -> Result<()> {
-        if !self.args.no_docker && self.free()? < self.high {
-            external::docker_pressure(self.device, self.high, age, self.args.apply);
-        }
+    fn run_actions(&mut self, after: &[Mode], age: u64) -> Result<()> {
+        let (count, bytes) = self.paths.actions.run(
+            after,
+            &Run {
+                args: &self.args,
+                progress: &self.progress,
+                filesystem: &self.filesystem,
+                paths: &self.paths,
+                age,
+                device: self.device,
+                high: self.high,
+                now: self.now,
+            },
+        )?;
+        self.cache_count += count;
+        self.cache_bytes = self.cache_bytes.saturating_add(bytes);
         Ok(())
     }
 }

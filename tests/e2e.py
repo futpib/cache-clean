@@ -1444,6 +1444,181 @@ select = "*"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(artifact.exists())
 
+    @unittest.skipUnless(os.environ.get("CACHE_CLEAN_TEST_NAMESPACE"), "requires bubblewrap")
+    def test_system_actions_in_private_root(self):
+        journal = self.file("journalctl", '#!/bin/sh\necho "$*" >>/home/run/journal-log\n')
+        journal.chmod(0o755)
+        log = self.home / "journal-log"
+        files = [self.file(f"pkg/unit-{i}") for i in range(101)]
+        kept = [self.file(f"pkg/{name}") for name in ("keep", "unit.lock", "dir/file", ".cache-clean")]
+        link = self.home / "pkg/link"
+        link.symlink_to("keep")
+        self.age()
+        fresh = self.file("pkg/new")
+        root = "/var/cache/pacman/pkg"
+        sandbox = ["bwrap", "--unshare-user", "--uid", "0", "--gid", "0", "--unshare-net",
+                   "--unshare-pid", "--die-with-parent", "--ro-bind", "/usr", "/usr",
+                   "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                   "--symlink", "usr/lib", "/lib64", "--dev", "/dev", "--proc", "/proc",
+                   "--tmpfs", "/var", "--dir", "/var/cache/pacman", "--bind", self.home / "pkg", root,
+                   "--bind", self.home, "/home/run", "--ro-bind", BINARY, "/clean",
+                   "--ro-bind", journal, "/usr/bin/journalctl", "--chdir", "/",
+                   "--", "/clean", "--no-docker", "--no-builds", "--protect", root + "/keep",
+                   "--include-journals", "--age", "90m"]
+
+        def run(*args, expected=0):
+            result = subprocess.run(sandbox + list(args), cwd="/", env={"PATH": "/usr/bin", "HOME": "/home/run"},
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+            return result.stdout + result.stderr
+
+        self.assertIn("101 package-cache file(s)", run())
+        self.assertEqual(log.read_text().splitlines(), ["--disk-usage"])
+        run("--apply", "--no-system")
+        self.assertTrue(all(path.exists() for path in files))
+        run("--apply")
+        self.assertEqual(log.read_text().splitlines(), ["--disk-usage", "--vacuum-time=5400s"])
+        self.assertFalse(any(path.exists() for path in files))
+        self.assertTrue(fresh.exists())
+        fresh.parent.chmod(0o777)
+        self.assertIn("untrusted cache directory", run("--apply", "--all-reproducible", expected=2))
+        self.assertTrue(fresh.exists())
+        fresh.parent.chmod(0o755)
+        run("--apply", "--all-reproducible")
+        self.assertFalse(fresh.exists())
+        self.assertTrue(all(path.exists() for path in kept))
+        self.assertTrue(link.is_symlink())
+
+    @unittest.skipIf(os.geteuid() == 0, "trusted extensions require an ordinary user")
+    def test_trusted_actions(self):
+        helper = self.file("helper", '''#!/usr/bin/python3
+import json, os, sys, time
+from pathlib import Path
+assert "NoNewPrivs:\\t1" in Path("/proc/self/status").read_text()
+with open(Path.home() / "events", "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+if sys.argv[1] == "status":
+    if os.getenv("TEST_PROBE") == "slow":
+        time.sleep(10)
+    print(os.getenv("TEST_PROBE", '{"mode":"idle"}'))
+elif sys.argv[1] == "collect":
+    sys.exit(int(os.getenv("TEST_FAIL", 0)))
+''')
+        helper.chmod(0o755)
+        config = self.file(".cache/trusted.toml", '''
+[actions.example]
+label = "Example"
+order = 50
+program = "@helper@"
+probes = [
+  { args = ["status"], format = "json", limit = 32, timeout = 1, checks = [{ path = "/mode", test = { equals = "idle" } }] },
+]
+steps = [
+  { args = ["collect", "--age={age}", "one argument $HOME"], unless = ["all_reproducible"], preview = "would collect after {duration}" },
+  { args = ["collect-all"], when = ["all_reproducible"] },
+  { args = ["report"], run = "always" },
+]
+[actions.pressure]
+label = "Pressure"
+order = 60
+after = "builds"
+program = "@helper@"
+steps = [{ args = ["target", "{high}", "{age}"] }]
+'''.replace("@helper@", str(helper)))
+        config.chmod(0o600)
+        self.age()
+        options = ["--trusted-actions", config]
+        log = self.home / "events"
+
+        def events():
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            log.unlink()
+            return calls
+
+        self.run_clean(*options, "--audit", pressure=True)
+        self.assertFalse(log.exists())
+        self.assertIn("would collect after 1 hour 30 minutes", self.run_clean(*options, "--age", "90m"))
+        self.assertEqual(events(), [["status"], ["report"]])
+        self.run_clean(*options, "--age", "90m", "--apply")
+        self.assertEqual(events(), [["status"], ["collect", "--age=5400", "one argument $HOME"], ["report"]])
+        self.run_clean(*options, "--apply", "--all-reproducible")
+        self.assertEqual(events(), [["status"], ["collect-all"], ["report"]])
+        self.assertTrue(config.exists())
+        self.run_clean(*options, "--apply", pressure=True, expected=1)
+        calls = events()
+        stat = os.statvfs(self.home)
+        high = str(int(99.9 * (stat.f_blocks * stat.f_frsize / 100)))
+        self.assertEqual(calls, [["target", high, str(age)] for age in [604800, 259200, 86400, 21600, 3600]])
+        for value in ["{}", '{"mode":"busy"}', "x" * 33, "slow"]:
+            self.env["TEST_PROBE"] = value
+            output = self.run_clean(*options, "--apply")
+            self.assertIn("Example unavailable", output)
+            self.assertEqual(events(), [["status"]])
+        del self.env["TEST_PROBE"]
+        self.env["TEST_FAIL"] = "1"
+        self.run_clean(*options, "--apply", expected=2)
+        self.assertEqual(events(), [["status"], ["collect", "--age=604800", "one argument $HOME"]])
+
+    @unittest.skipUnless(os.environ.get("CACHE_CLEAN_TEST_NAMESPACE") and os.geteuid() != 0,
+                         "requires bubblewrap and an ordinary user")
+    def test_pressure_rechecks_space_between_steps(self):
+        disk = self.home / "runtime"
+        config = self.file("actions.toml", '''
+[actions.release]
+label = "Release temporary storage"
+order = 10
+after = "caches"
+program = "/usr/bin/rm"
+steps = [{ args = ["@disk@/filler"] }, { args = ["@disk@/must-not-run"] }]
+'''.replace("@disk@", str(disk)))
+        config.chmod(0o600)
+        sandbox = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev",
+                   "--size", str(8 << 20), "--tmpfs", disk,
+                   "--unshare-net", "--die-with-parent", "--", "/bin/sh", "-ec",
+                   'dd if=/dev/zero of="$XDG_RUNTIME_DIR/filler" bs=1M count=6 status=none && exec "$@"',
+                   "sh", BINARY, "--trusted-actions", config, "--pressure", "--apply", "--no-docker",
+                   "--build-root", self.code, "--filesystem", disk, "--low-watermark", "4MiB",
+                   "--high-watermark", "6MiB"]
+        result = subprocess.run(sandbox, cwd="/", env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("target reached", result.stdout)
+
+    def test_untrusted_actions_cannot_run(self):
+        helper = self.file("helper", '#!/bin/sh\ntouch "$HOME/executed"\n')
+        helper.chmod(0o755)
+        header = '[actions.sample]\norder = 1\nlabel = "Example"\n'
+        program = f'program = "{helper}"\n'
+        steps = 'steps = [{ args = [], run = "always" }]\n'
+        valid = header + program + steps
+        policy = self.file("code/project/.cache-clean", valid)
+        self.run_clean("--apply")
+        old = self.file(".cache/keep-until-valid")
+        self.age()
+        for value in [valid, valid.replace("actions.sample", "actions.docker"),
+                      '[actions.packages.files]\nroot = "/tmp"\n', '[actions]\njournals = true\n']:
+            cfg = self.file("config.toml", value)
+            self.run_clean("--apply", "--config", cfg, expected=2)
+        for value in [
+            header + program + 'steps = [{ args = [], privileged = true }]\n',
+            header + 'files = { privileged = true, batch = 1, root = "/tmp" }\n',
+            header + 'program = "relative"\n' + steps,
+            valid + 'probes = [{ args = [], format = "json", checks = [{ test = { matches = "undefined" } }] }]\n',
+            valid + 'probes = [{ args = [], timeout = 31 }]\n',
+            valid + 'selector = "docker_only"\n',
+            valid + 'unknown = true\n',
+        ]:
+            cfg = self.file("actions.toml", value)
+            self.run_clean("--apply", "--trusted-actions", cfg, expected=2)
+        cfg = self.file("actions.toml", valid)
+        link = self.home / "symlink"
+        link.symlink_to(cfg)
+        for path in [policy, link]:
+            self.run_clean("--apply", "--trusted-actions", path, expected=2)
+        cfg.chmod(0o666)
+        self.run_clean("--apply", "--trusted-actions", cfg, expected=2)
+        self.assertTrue(old.exists())
+        self.assertFalse((self.home / "executed").exists())
+
     def docker(self, remote=False):
         script = self.file("bin/docker", '''#!/usr/bin/python3
 import json, os, sys
@@ -1453,11 +1628,13 @@ with open(os.environ['DOCKER_TEST_LOG'], 'a') as f:
 if args[:2] == ['context', 'inspect']:
     print(json.dumps(os.environ.get('DOCKER_TEST_ENDPOINT', 'unix:///var/run/docker.sock')))
 elif args[0] == 'info' and '--format' in args:
-    print(json.dumps({'DockerRootDir': os.environ['HOME'], 'ClientInfo': {'Context':'default'}}))
+    print(json.dumps({'DockerRootDir': os.getenv('TEST_DOCKER_ROOT', os.environ['HOME']),
+                      'ClientInfo': {'Context': os.getenv('TEST_DOCKER_CONTEXT', 'default')}}))
 elif args[:2] == ['buildx', 'ls']:
-    print(json.dumps({'Current':True, 'Driver':'docker', 'Name':'default', 'Nodes':[{'Endpoint':'default'}]}))
+    builder = {'Current':True, 'Driver':'docker', 'Name':'default', 'Nodes':[{'Endpoint':'default'}]}
+    print(os.getenv('TEST_DOCKER_BUILDERS', json.dumps(builder)))
 elif '--help' in args:
-    print('--min-free-space')
+    print(os.getenv('TEST_DOCKER_HELP', '     --min-free-space bytes   Target'))
 ''')
         script.chmod(0o755)
         self.env['PATH'] = str(script.parent) + os.pathsep + os.environ['PATH']
@@ -1481,6 +1658,51 @@ elif '--help' in args:
         self.assertIn(['network', 'prune', '--force', '--filter', 'until=604800s'], commands)
         self.assertFalse(any('volume' in cmd for cmd in commands))
 
+    def test_docker_manual_age_and_disable(self):
+        self.docker()
+        log = self.home / "docker-log"
+        cmd = [BINARY, "--docker-only", "--age", "90m", "--apply"]
+        config = self.file("config.toml", "[actions]\ndocker = false\n")
+        subprocess.run(cmd + ["--config", config], check=True, env=self.env, cwd="/", timeout=60)
+        self.assertFalse(log.exists())
+        subprocess.run(cmd, check=True, env=self.env, cwd="/", timeout=60)
+        self.assertEqual([json.loads(line) for line in log.read_text().splitlines()], [
+            ["info"],
+            ["builder", "prune", "--force", "--filter", "until=5400s"],
+            ["image", "prune", "--force", "--filter", "until=5400s"],
+            ["network", "prune", "--force", "--filter", "until=5400s"],
+            ["system", "df"],
+        ])
+
+    def test_docker_pressure_requires_all_probes(self):
+        self.docker()
+        config = self.file("config.toml", 'pressure_ages = ["1h"]\n')
+        log = self.home / "docker-log"
+        good = dict(Current=True, Name="default", Driver="docker", Nodes=[dict(Endpoint="default")])
+        bad = [
+            dict(DOCKER_HOST="tcp://other"), dict(BUILDX_BUILDER="other"),
+            dict(TEST_DOCKER_ROOT="/proc"), dict(TEST_DOCKER_CONTEXT="other"),
+            dict(TEST_DOCKER_HELP="--min-free-space-extra"),
+            dict(TEST_DOCKER_BUILDERS="invalid json"),
+            dict(TEST_DOCKER_BUILDERS=json.dumps(good) + "\n" + json.dumps(dict(good, Name="other"))),
+            dict(TEST_DOCKER_BUILDERS=json.dumps(dict(good, Driver="docker-container"))),
+            dict(TEST_DOCKER_BUILDERS=json.dumps(dict(good, Nodes=good["Nodes"] * 2))),
+            dict(TEST_DOCKER_BUILDERS=json.dumps(dict(good, Current=False))),
+            dict(TEST_DOCKER_BUILDERS=json.dumps(dict(Current=True))),
+        ]
+        for overrides in bad:
+            with self.subTest(overrides=overrides):
+                log.unlink(missing_ok=True)
+                result = subprocess.run([BINARY, "--pressure", "--apply", "--filesystem", self.home,
+                                         "--low-watermark", "99%", "--high-watermark", "99.9%",
+                                         "--build-root", self.code, "--config", config],
+                                        env=dict(self.env, **overrides), cwd="/", capture_output=True,
+                                        text=True, timeout=60)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("Docker build cache unavailable", result.stdout)
+                commands = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertFalse(any("prune" in cmd and "--help" not in cmd for cmd in commands))
+
     def test_docker_pressure_rejects_remote_endpoint(self):
         self.docker(remote=True)
         result = subprocess.run([BINARY, '--pressure', '--apply', '--filesystem', str(self.home),
@@ -1488,6 +1710,7 @@ elif '--help' in args:
                                 env=self.env, cwd='/', capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         commands = [json.loads(line) for line in (self.home / 'docker-log').read_text().splitlines()]
+        self.assertIn("endpoint is not a local socket", result.stdout)
         self.assertFalse(any('prune' in cmd for cmd in commands))
 
     def test_docker_pressure_uses_local_native_free_space_target(self):

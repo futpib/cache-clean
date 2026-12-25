@@ -12,6 +12,9 @@ pub struct Args {
     /// Read overrides from this TOML file (default: $XDG_CONFIG_HOME/cache-clean/config.toml)
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
+    /// Load additional executable actions from an explicitly trusted, private TOML file
+    #[arg(long, value_name = "PATH")]
+    pub trusted_actions: Option<PathBuf>,
     /// Print the shipped TOML defaults and exit
     #[arg(long, exclusive = true)]
     pub print_defaults: bool,
@@ -73,7 +76,41 @@ pub struct Args {
     #[arg(long, default_value_t = 4096, value_parser = clap::value_parser!(u32).range(1..=65536))]
     pub batch_size: u32,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Switch {
+    NoSystem,
+    NoDocker,
+    IncludeJournals,
+    IncludeStoppedContainers,
+    AllReproducible,
+    NoBuilds,
+}
+
+impl Switch {
+    pub fn set(self, args: &Args) -> bool {
+        match self {
+            Self::NoSystem => args.no_system,
+            Self::NoDocker => args.no_docker,
+            Self::IncludeJournals => args.include_journals,
+            Self::IncludeStoppedContainers => args.include_stopped_containers,
+            Self::AllReproducible => args.all_reproducible,
+            Self::NoBuilds => args.no_builds,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionSelector {
+    DockerOnly,
+}
+
 impl Args {
+    pub fn action_selector(&self) -> Option<ActionSelector> {
+        self.docker_only.then_some(ActionSelector::DockerOnly)
+    }
+
     pub fn validate(mut self) -> Result<Self> {
         if self.audit {
             self.pressure = true;
